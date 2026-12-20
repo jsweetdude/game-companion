@@ -516,14 +516,23 @@ class View:
         if goal and tracker.get("mission_id") == goal and tracker.get("distance_m") is not None:
             dist[goal] = f"{tracker['distance_m']} m"
         if last:
+            found = self.store.get("map_points") or {}
+            fresh = found.get("ts") == last["ts"]
+            you = found.get("you") if fresh else None
+            marker = found.get("marker") if fresh else None
+            points, goal_point = [], {}
+            # The marker is the game's tracked quest: tie it to the goal only when the tracker shows the goal.
+            if marker and goal and tracker.get("mission_id") == goal:
+                points = [{"id": "tracked", "x": marker["x"], "y": marker["y"], "name": "Tracked quest", "note": "Your goal's marker on the map."}]
+                goal_point = {goal: "tracked"}
             return {
                 "src": f"/frames/map.jpg?ts={int(last['ts'])}",
                 "w": last["w"],
                 "h": last["h"],
-                "you": None,
+                "you": you,
                 "seen": "Map seen " + ago(last["ts"], now),
-                "points": [],
-                "goalPoint": {},
+                "points": points,
+                "goalPoint": goal_point,
                 "goalDist": dist,
             }
         return {

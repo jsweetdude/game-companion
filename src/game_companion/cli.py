@@ -27,6 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--fps", type=float, default=1.0, help="Frames a second taken from the card.")
     c.add_argument("--no-send", action="store_true", help="Record only; send nothing.")
     c.add_argument("--key", help="The key `serve --host` printed, when the service is open to other devices.")
+    c.add_argument("--no-detect", action="store_true", help="Turn off the menu detector.")
 
     sub.add_parser("devices", help="List the cameras and microphones macOS shows.")
 
@@ -93,7 +94,7 @@ def cmd_capture(st: config.Settings, args) -> int:
 
     w, h = (int(x) for x in args.size.split("x"))
     server = args.server or f"http://127.0.0.1:{st.port}"
-    return run(args.device, server, w, h, args.interval, args.record, args.fps, not args.no_send, args.key)
+    return run(args.device, server, w, h, args.interval, args.record, args.fps, not args.no_send, args.key, not args.no_detect)
 
 
 def cmd_devices(st: config.Settings, args) -> int:

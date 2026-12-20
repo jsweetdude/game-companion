@@ -15,6 +15,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from .detector import Detector
+
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
 
 
@@ -93,6 +95,7 @@ def run(
     fps: float = 1.0,
     send: bool = True,
     key: str | None = None,
+    detect: bool = True,
 ) -> int:
     video, _ = list_devices()
     if device not in video:
@@ -101,22 +104,32 @@ def run(
         return 2
     if record:
         record.mkdir(parents=True, exist_ok=True)
-    cmd = ffmpeg_cmd(device, width, height, 30, fps)
+    detector = Detector() if detect and send else None
+    take_fps = max(fps, 3.0) if detector else fps  # the detector looks three times a second
+    cmd = ffmpeg_cmd(device, width, height, 30, take_fps)
     print(f"Capturing {device} at {width}x{height}, {fps} frame(s) a second." + (f" Recording to {record}." if record else ""))
     if send:
         print(f"Sending a frame every {interval:g} s to {server}. Press Ctrl-C to stop.")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    last_sent = 0.0
-    sent = recorded = failed = frames = 0
+    last_sent = last_recorded = 0.0
+    sent = recorded = failed = frames = triggers = 0
     try:
         for jpeg in jpeg_frames(proc.stdout):
             now = time.time()
             frames += 1
-            if record:
+            if record and now - last_recorded >= 1.0 / fps:
                 (record / f"{now:.3f}.jpg").write_bytes(jpeg)
                 recorded += 1
-            if send and now - last_sent >= interval:
-                if post_frame(server, jpeg, now, key=key):
+                last_recorded = now
+            trigger = None
+            if detector:
+                try:
+                    trigger = detector.feed(jpeg, now)
+                except Exception:
+                    trigger = None  # a frame the detector can't read is just not a trigger
+            if send and (trigger or now - last_sent >= interval):
+                triggers += bool(trigger)
+                if post_frame(server, jpeg, now, trigger=trigger, key=key):
                     sent += 1
                     failed = 0
                 else:
@@ -124,8 +137,8 @@ def run(
                     if failed in (1, 10):
                         print("The companion service isn't answering. Is `game-companion serve` running?", file=sys.stderr)
                 last_sent = now
-            if frames % max(1, round(60 * fps)) == 0:
-                print(f"  sent {sent}, recorded {recorded}", flush=True)
+            if frames % max(1, round(60 * take_fps)) == 0:
+                print(f"  sent {sent} ({triggers} for menus), recorded {recorded}", flush=True)
     except KeyboardInterrupt:
         stopped_by_john = True
     else:

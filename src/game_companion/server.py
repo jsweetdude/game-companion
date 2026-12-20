@@ -32,6 +32,7 @@ from . import oncourse
 from .costs import CapReached, SpendingCap
 from .events import HANDOFF, NUDGE, RECAP, Events, is_intent
 from .kb import KnowledgeBase
+from .mapfind import MapFinder
 from .match import Matcher
 from .planner import Planner
 from .reader import BadFrame, CreditTooLow, FrameReader, ReadResult, prepare_jpeg
@@ -53,6 +54,7 @@ CHAT_ON_CONNECT = 50
 TIPS_DEBOUNCE_S = 3.0
 NUDGE_AFTER_S = 300
 NUDGE_GAP_S = 600
+MAP_LOCATE_GAP_S = 20
 SEND_TIMEOUT_S = 2.0
 TRIGGER_MIN_GAP_S = 3.0
 MAX_FRAME_BYTES = 12_000_000
@@ -79,8 +81,11 @@ class Hub:
         reader: FrameReader | None,
         planner: Planner | None = None,
         ears: Ears | None = None,
+        mapfinder: MapFinder | None = None,
     ):
         self.settings = settings
+        self.mapfinder = mapfinder
+        self.last_locate = 0.0
         self.planner = planner
         self.events = Events(planner) if planner is not None and hasattr(planner, "client") else None
         self.ears = ears
@@ -449,7 +454,10 @@ class Hub:
                 log.warning("read failed: %s", result.error)
             if result.reading:
                 if result.reading.screen == "world_map":
-                    await asyncio.to_thread(self._save_map, frame, ts)
+                    jpeg = await asyncio.to_thread(self._save_map, frame, ts)
+                    if self.mapfinder and time.monotonic() - self.last_locate >= MAP_LOCATE_GAP_S:
+                        self.last_locate = time.monotonic()
+                        self.spawn(self.locate(jpeg, ts))
                 outcome = self.rules.apply(result.reading, ts)
                 if not self.recapped and meta.get("source") == "capture":
                     self.recapped = True  # after the first good reading, so the recap knows the screen
@@ -468,11 +476,34 @@ class Hub:
         log.error(why)
         await self.broadcast()
 
-    def _save_map(self, frame: bytes, ts: float) -> None:
-        jpeg = prepare_jpeg(frame, self.reader.height if self.reader else 1080)
-        (self.settings.frames_dir / "map.jpg").write_bytes(jpeg)
+    def _save_map(self, frame: bytes, ts: float) -> bytes:
+        jpeg = prepare_jpeg(frame, 1080)  # the map keeps full detail for the panel and the locate call
+        _write_atomic(self.settings.frames_dir / "map.jpg", jpeg)
         w, h = Image.open(io.BytesIO(jpeg)).size
         self.store.put("map_frame", {"ts": ts, "w": w, "h": h})
+        return jpeg
+
+    async def locate(self, jpeg: bytes, ts: float) -> None:
+        """Find John's arrow and the tracked marker on the map just saved, for the panel's crop."""
+        if self.paused:
+            return
+        frame = self.store.get("map_frame") or {}
+        try:
+            pts, cost = await asyncio.to_thread(self.mapfinder.find, jpeg, frame.get("w", 1920), frame.get("h", 1080))
+        except (CreditTooLow, CapReached):
+            return
+        except Exception:
+            log.exception("map locate failed")
+            return
+        self.store.add_call("map", self.mapfinder.model, {}, cost, 0)
+        if (self.store.get("map_frame") or {}).get("ts") != ts:
+            return  # a newer map arrived meanwhile
+        self.store.put("map_points", {
+            "ts": ts,
+            "you": pts.player.model_dump() if pts and pts.player else None,
+            "marker": pts.tracked_marker.model_dump() if pts and pts.tracked_marker else None,
+        })
+        await self.broadcast()
 
     async def watch_capture(self) -> None:
         """Warn the open page when frames stop arriving, without waiting for a frame."""
@@ -498,8 +529,9 @@ def create_app(
     key: str | None = None,
     planner: Planner | None = None,
     ears: Ears | None = None,
+    mapfinder: MapFinder | None = None,
 ) -> FastAPI:
-    hub = Hub(settings, kb, store, reader, planner, ears)
+    hub = Hub(settings, kb, store, reader, planner, ears, mapfinder)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -722,14 +754,15 @@ def make(settings: Settings, with_reader: bool = True, host: str | None = None) 
     settings.ensure_dirs()
     kb = KnowledgeBase.load(settings.kb_dir)
     store = Store(settings.db_path)
-    reader = planner = None
+    reader = planner = mapfinder = None
     if with_reader:
-        cap = SpendingCap(settings.session_cap_usd)  # one cap for reading and questions
+        cap = SpendingCap(settings.session_cap_usd)  # one cap for reading, questions and maps
         reader = FrameReader(settings.reader_model, settings.reader_height, cap)
         planner = Planner(kb, cap)
+        mapfinder = MapFinder(cap)
     ears = Ears() if settings.voice else None
     key = None if (host or settings.host) in LOOPBACK else secrets.token_urlsafe(16)
-    return create_app(settings, kb, store, reader, key, planner, ears), key
+    return create_app(settings, kb, store, reader, key, planner, ears, mapfinder), key
 
 
 def _warm(ears: Ears) -> None:
