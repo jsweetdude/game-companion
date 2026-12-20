@@ -182,7 +182,7 @@ class Planner:
                 say(sent.strip())
             buf = parts[-1]
 
-        held = self.cap.reserve(self._worst_case(system, messages)) if self.cap else 0.0
+        held = self.cap.reserve(2 * self._worst_case(system, messages)) if self.cap else 0.0  # a fallback can bill twice
         try:
             final = self._stream(system, messages, effort, feed)
         except anthropic.APIStatusError as e:
@@ -199,6 +199,8 @@ class Planner:
             for sent in _sentences(buf):
                 say(sent)
         cost = cost_of(self.model, final.usage)
+        if getattr(final, "model", self.model) != self.model:
+            cost = held  # a fallback answered: two attempts billed, keep the whole reservation
         if self.cap:
             self.cap.settle(held, cost)
         detail = "".join(detail_parts).strip() or None

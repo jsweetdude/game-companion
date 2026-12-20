@@ -138,7 +138,7 @@ class View:
                 "defaultMode": "active",
                 "groups": [{
                     "id": "custom/all", "name": "Custom", "open": True,
-                    "items": [{"id": c["id"], "name": c["name"], "status": "active", "mins": 30, "why": "Your goal", "ctx": "You said: " + c.get("said", "")} for c in customs],
+                    "items": [{"id": c["id"], "name": c["name"], "status": "active", "mins": 30, "why": "Your goal", "ctx": "A goal you named."} for c in customs],
                 }],
             })
 
@@ -161,7 +161,9 @@ class View:
         for gid, t in tips.items():
             written = self.store.get(f"tips:{gid}")
             if written:
-                t["rows"] = written  # Sonnet's tips for this goal, already checked
+                # Sonnet's tips for this goal, already checked. Level and the current step stay live.
+                live = [r for r in t["rows"] if r["k"] in ("Level", "Now")]
+                t["rows"] = live + [r for r in written if r["k"] not in ("Level", "Now")]
 
         snap = {
             "player": {

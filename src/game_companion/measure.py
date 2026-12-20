@@ -235,15 +235,17 @@ def replay_report(store: Store, kb: KnowledgeBase, matcher: Matcher, folder: Pat
     pts = oncourse.timeline(rows, goals, matcher.mission, readings[-1]["ts"] if readings else 0)
     states = Counter(p.state for p in pts)
     # Nudges that would have fired: off course for 5 minutes, at most one per 10 minutes.
-    would_nudge, off_since, last = 0, None, -1e9
+    busy = {r["ts"] for r in readings if r["data"] and (r["data"].get("combat") or r["screen"] in ("cutscene", "dialogue", "loading", "other"))}
+    would_nudge, off_since, last, prev_ts = 0, None, -1e9, None
     for p_ in pts:
-        if p_.state == "off":
+        if p_.state != "off" or (prev_ts is not None and p_.ts - prev_ts > oncourse.GAP_S):
+            off_since = p_.ts if p_.state == "off" else None
+        else:
             off_since = off_since if off_since is not None else p_.ts
-            if p_.ts - off_since >= 300 and p_.ts - last >= 600:
+            if p_.ts - off_since >= 300 and p_.ts - last >= 600 and p_.ts not in busy:
                 would_nudge += 1
                 last = p_.ts
-        else:
-            off_since = None
+        prev_ts = p_.ts
     tracker_missions = [e for e in evs if e["kind"] == "tracker"]
     unmatched = [e["title"] for e in tracker_missions if not e.get("mission_id")]
     sonnet_calls = sum(kinds[k] for k in SONNET_EVENTS) + kinds["tracker"] + screens.get("other", 0)

@@ -143,11 +143,18 @@ class Hub:
         gate = Gate(self.kb, self.store.progress(), self.store.get("tracker") or {})
         return gate, self.view.checker(gate)
 
+    def goal_name(self, gid: str | None) -> str | None:
+        if not gid:
+            return None
+        if gid.startswith("custom:"):
+            return next((c["name"] for c in self.store.get("custom_goals") or [] if c["id"] == gid), None)
+        return (self.kb.get(gid) or {}).get("name")
+
     def _state(self) -> dict:
         tracker = self.store.get("tracker") or {}
         goal = (self.store.get("goal") or {}).get("id")
         return {
-            "goal": (self.kb.get(goal) or {}).get("name") if goal else None,
+            "goal": self.goal_name(goal),
             "tracker": tracker.get("title"),
             "tracker_step": tracker.get("step"),
             "compass_m": tracker.get("distance_m"),
@@ -161,8 +168,11 @@ class Hub:
             return
         if gid == "roam" or gid.startswith(("upgrade:", "custom:")) or self.store.get(f"tips:{gid}"):
             return
-        gate, checker = self._gate()
         async with self.ask_lock:
+            # Recheck after waiting: the goal may have changed, or tips arrived, or reading paused.
+            if self.paused or (self.store.get("goal") or {}).get("id") != gid or self.store.get(f"tips:{gid}"):
+                return
+            gate, checker = self._gate()
             try:
                 rows, cost = await asyncio.to_thread(self.events.tips, gid, gate, checker)
             except (CreditTooLow, CapReached):
@@ -181,10 +191,11 @@ class Hub:
             return
         turn = {"id": uuid.uuid4().hex[:12], "q": "", "spoken": "", "detail": None, "source": "companion", "ts": time.time(), "state": "thinking", "error": None}
         loop = asyncio.get_running_loop()
-        calm = self.calm()
 
         def on_sentence(sentence: str) -> None:
-            msg = {"type": "sentence", "id": turn["id"], "sentence": sentence, "speak": calm, "unprompted": True}
+            # Each sentence checks the newest frame: a fight or a cutscene can start mid-line.
+            speak = self.settings.voice and self.calm()
+            msg = {"type": "sentence", "id": turn["id"], "sentence": sentence, "speak": speak, "unprompted": True}
             asyncio.run_coroutine_threadsafe(self.send(msg), loop)
 
         gate, checker = self._gate()
@@ -206,10 +217,10 @@ class Hub:
     def calm(self) -> bool:
         """Read the last frame before speaking unprompted: hold the line in a fight, a cutscene or a dialogue."""
         last = self.store.recent_readings(1)
-        if not last or not last[0]["data"]:
-            return True
+        if not last or not last[0]["data"] or time.time() - last[0]["ts"] > 30:
+            return False  # nothing recent to go on: show it, don't say it
         d = last[0]["data"]
-        return d.get("screen") not in ("cutscene", "dialogue", "loading") and not d.get("combat")
+        return d.get("screen") not in ("cutscene", "dialogue", "loading", "other") and not d.get("combat")
 
     def check_course(self, now: float) -> None:
         """Track how long John has been off course; nudge only when settings allow and the moment is calm."""
@@ -220,8 +231,10 @@ class Hub:
             if r["data"]
         ]
         state = oncourse.judge(rows, goal, now, self.matcher.mission) if rows else "unknown"
-        if state != "off":
-            self.off_since = None
+        gap = len(rows) > 1 and rows[-1]["ts"] - rows[-2]["ts"] > oncourse.GAP_S
+        if state != "off" or gap or goal != getattr(self, "off_goal", None):
+            self.off_since = now if state == "off" else None
+            self.off_goal = goal
             return
         self.off_since = self.off_since or now
         if (
@@ -238,7 +251,7 @@ class Hub:
         turn = {"id": uuid.uuid4().hex[:12], "q": "", "spoken": text, "detail": None, "source": "companion", "ts": time.time(), "state": "done", "error": None}
         self.chat.append(turn)
         self.store.add_event("qa", {k: turn.get(k) for k in ("id", "q", "spoken", "source", "ts")})
-        if speak:
+        if speak and self.settings.voice:
             await self.send({"type": "sentence", "id": turn["id"], "sentence": text, "speak": True, "unprompted": True})
         await self.send({"type": "answer", "turn": self.public(turn)})
 
@@ -306,7 +319,7 @@ class Hub:
             goal = (self.store.get("goal") or {}).get("id")
             place = self.store.get("place") or {}
             state = {
-                "goal": (self.kb.get(goal) or {}).get("name") if goal else None,
+                "goal": self.goal_name(goal),
                 "tracker": tracker.get("title"),
                 "tracker_step": tracker.get("step"),
                 "compass_m": tracker.get("distance_m"),
@@ -316,12 +329,12 @@ class Hub:
             history = [
                 {"q": t["q"], "a": (t["spoken"] or "") + ("\n" + t["detail"] if t.get("detail") else "")}
                 for t in self.chat
-                if t is not turn and t.get("state") == "done" and t.get("spoken") and not t.get("error")
+                if t is not turn and t.get("state") == "done" and t.get("q") and t.get("spoken") and not t.get("error")
             ][-HISTORY_TURNS:]
             frame = turn.pop("_frame", None)
             if self.events and is_intent(turn["q"]):
-                await self._intent(turn, gate, checker, goal)
-                return
+                if await self._intent(turn, gate, checker, goal):
+                    return
             try:
                 ans = await asyncio.to_thread(
                     self.planner.ask, turn["q"], gate, checker, goal, state, history, frame, on_sentence
@@ -347,8 +360,10 @@ class Hub:
             )
         await self.send({"type": "answer", "turn": self.public(turn)})
 
-    async def _intent(self, turn: dict, gate, checker, goal: str | None) -> None:
-        """John said what he's doing: make it the goal (a real objective first, else Custom)."""
+    async def _intent(self, turn: dict, gate, checker, goal: str | None) -> bool:
+        """John said what he's doing: make it the goal (a real objective first, else Custom).
+        Returns False when it turns out to be a question, for the normal answer path."""
+        revision = (self.store.get("goal") or {}).get("ts")
         snap = self.view.snapshot()
         options = [
             {"id": it["id"], "name": it.get("short") or it["name"], "where": it.get("where")}
@@ -363,7 +378,13 @@ class Hub:
             turn.update(state="done", error="Couldn't work out the goal. Pick it in Objectives instead.")
         else:
             self.store.add_call("intent", self.planner.model, {}, cost, 0)
+            if result.get("no_change"):
+                return False
+            if (self.store.get("goal") or {}).get("ts") != revision:
+                result = {"reply": "You picked another goal meanwhile, so I left it."}
             new = result.get("id")
+            if new and not self.selectable(new):
+                new = None
             if not new and result.get("custom_title"):
                 customs = self.store.get("custom_goals") or []
                 new = f"custom:{len(customs) + 1}"
@@ -378,6 +399,7 @@ class Hub:
         self.store.add_event("qa", {k: turn.get(k) for k in ("id", "q", "spoken", "detail", "source", "ts", "error")})
         await self.send({"type": "answer", "turn": self.public(turn)})
         await self.broadcast()
+        return True
 
     def _fresh_frame(self) -> bytes | None:
         path = self.settings.frames_dir / "latest.jpg"
@@ -429,6 +451,9 @@ class Hub:
                 if result.reading.screen == "world_map":
                     await asyncio.to_thread(self._save_map, frame, ts)
                 outcome = self.rules.apply(result.reading, ts)
+                if not self.recapped and meta.get("source") == "capture":
+                    self.recapped = True  # after the first good reading, so the recap knows the screen
+                    self.spawn(self.say_unprompted(RECAP.format(pending=len(self.store.progress().get("pending", [])))))
                 for ev in outcome.events:
                     if ev["kind"] == "completed":
                         name = (self.kb.missions.get(ev["mission_id"]) or {}).get("name", "a mission")
@@ -564,10 +589,6 @@ def create_app(
         except ValueError:
             raise HTTPException(400, "X-Frame-Ts must be a Unix time.")
         hub.last_frame_ts = time.time()
-        if not hub.capture_seen and not hub.recapped and source == "capture":
-            hub.recapped = True
-            pending = len(store.progress().get("pending", []))
-            hub.spawn(hub.say_unprompted(RECAP.format(pending=pending)))
         hub.capture_seen = True
         await asyncio.to_thread(_write_atomic, settings.frames_dir / "latest.jpg", data)
         if source == "replay":
@@ -736,9 +757,16 @@ def write_record(settings: Settings, kb: KnowledgeBase, store: Store) -> None:
     if not evs and not store.recent_readings(1):
         return
     started = store.session_started()
-    names = lambda ids: ", ".join((kb.missions.get(i) or {}).get("name", i) for i in ids) or "none"
+    gate = Gate(kb, store.progress())
+
+    def names(ids):
+        shown = [kb.missions[i]["name"] for i in ids if i in kb.missions and gate.visible(i)]
+        hidden = len([i for i in ids if i not in kb.missions or not gate.visible(i)])
+        text = ", ".join(shown) or "none"
+        return text + (f" (and {hidden} not shown until you get there)" if hidden else "")
+
     done = [e["mission_id"] for e in evs if e["kind"] == "completed"]
-    held = [e["mission_id"] for e in evs if e["kind"] == "completion_pending"]
+    held = list(store.progress().get("pending", []))
     goals = [e.get("goal_id") for e in evs if e["kind"] == "goal"]
     questions = sum(1 for e in evs if e["kind"] == "qa" and e.get("q"))
     lines = [

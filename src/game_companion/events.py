@@ -26,6 +26,7 @@ from .planner import INSTRUCTIONS, MODEL, Answer, Planner
 from .reader import CreditTooLow, is_low_credit
 from .spoilers import Checker, Gate, scrub
 
+NOT_INTENT = re.compile(r"\b(know|ask|understand|check|find out|learn|hear)\b.*\?|\b(want|like) to (know|ask|check|understand|find out)\b|\?\s*$", re.I)
 INTENT = re.compile(
     r"^\s*(i'?m (going to|gonna|heading|off to|doing|about to)|i am (going to|doing)|i'?ll|i will|i want to|i'?d like to|let'?s|"
     r"going to|gonna|make (this|that|it) my goal|switch (my goal )?to|new goal)\b",
@@ -34,10 +35,12 @@ INTENT = re.compile(
 
 
 def is_intent(text: str) -> bool:
-    return bool(INTENT.search(text or ""))
+    """A statement of what John is doing, not a question about it."""
+    return bool(INTENT.search(text or "")) and not NOT_INTENT.search(text or "")
 
 
 class IntentMatch(BaseModel):
+    change_goal: bool = Field(description="False if John is asking something rather than saying what he will do")
     objective_id: Optional[str] = Field(description="The id of the open objective John means, exactly as listed, or null")
     custom_title: Optional[str] = Field(description="If nothing listed fits: a short title for a custom goal, else null")
     reply: str = Field(description="One short spoken sentence confirming the new goal")
@@ -64,7 +67,8 @@ class Events:
     def _parse(self, system: list, user: str, schema, max_tokens: int = 1200):
         """One structured Sonnet call under the cap; returns (parsed, cost)."""
         price = PRICES[self.planner.model]
-        worst = ((len(json.dumps(system)) + len(user)) / 3 * price.cache_write + max_tokens * price.output) / 1_000_000
+        # Two attempts at worst: a refusal can be billed before its fallback answers.
+        worst = 2 * ((len(json.dumps(system)) + len(user)) / 3 * price.cache_write + max_tokens * price.output) / 1_000_000
         held = self.cap.reserve(worst) if self.cap else 0.0
         try:
             resp = self.planner.client.beta.messages.parse(
@@ -88,8 +92,11 @@ class Events:
                 self.cap.settle(held, None)
             raise
         cost = cost_of(self.planner.model, resp.usage)
+        if getattr(resp, "model", self.planner.model) != self.planner.model:
+            cost = None  # a fallback answered: two attempts were billed, so keep the whole reservation
         if self.cap:
             self.cap.settle(held, cost)
+        cost = cost if cost is not None else held
         if resp.stop_reason in ("refusal", "max_tokens"):
             return None, cost
         return resp.parsed_output, cost
@@ -115,6 +122,8 @@ class Events:
         if out is None:
             return {"reply": None}, cost
         ids = {o["id"] for o in options}
+        if not out.change_goal:
+            return {"no_change": True}, cost
         result: dict = {"reply": out.reply if checker.clean(out.reply) else None}
         if out.objective_id in ids:
             result["id"] = out.objective_id
@@ -134,9 +143,17 @@ class Events:
         out, cost = self._parse(self._system(gate, checker, goal), "STATE:\n" + state + "\n\n" + user, Tips, 900)
         if out is None:
             return None, cost
-        rows = [r.model_dump() for r in out.rows[:8]]
-        rows = scrub(rows, checker)
-        return rows, cost
+        # Read in order, across each row's label and text: everything after a locked name is dropped,
+        # since the rows that follow may describe what that person or place holds.
+        kept, prev = [], ""
+        for r in out.rows[:8]:
+            row = r.model_dump()
+            text = f"{row['k']}: {row['t']}"
+            if checker.check(text) or checker.check(prev + " " + text):
+                break
+            kept.append(row)
+            prev = text
+        return (kept or None), cost
 
     # Spoken lines ---------------------------------------------------------------
 
