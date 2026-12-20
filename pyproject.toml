@@ -1,0 +1,29 @@
+[project]
+name = "game-companion"
+version = "0.1.0"
+description = "A companion for console games: reads the screen, keeps the plan, shows the next step."
+authors = [
+    { name = "John Sweet", email = "168502562+jsweetdude@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "anthropic>=2.23.0",
+    "fastapi>=0.168.3",
+    "opencv-python>=5.1.0.95",
+    "pillow>=13.0.0",
+    "rapidfuzz>=4.0.1",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[project.scripts]
+game-companion = "game_companion:main"
+
+[build-system]
+requires = ["uv_build>=0.11.16,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]

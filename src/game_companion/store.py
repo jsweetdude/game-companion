@@ -1,0 +1,191 @@
+"""The state store the program owns: SQLite, one file, safe across restarts.
+
+Tables:
+- readings: every frame read, with its fields, tokens and cost
+- events: the timeline (tracker changes, places, completions, goal picks)
+- kv: current state as JSON values (progress, goal, tracker, place, plan)
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS readings (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    session INTEGER NOT NULL,
+    source TEXT,
+    frame TEXT,
+    screen TEXT,
+    data TEXT,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read INTEGER,
+    cache_write INTEGER,
+    cost REAL,
+    ms INTEGER,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    session INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    data TEXT
+);
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY,
+    started REAL NOT NULL,
+    ended REAL
+);
+CREATE INDEX IF NOT EXISTS readings_session ON readings(session, ts);
+CREATE INDEX IF NOT EXISTS events_session ON events(session, ts);
+"""
+
+DEFAULT_PROGRESS = {
+    "completed": [],
+    # Completions seen on screen but not yet confirmed by a second signal or by John.
+    "pending": [],
+    "level": None,
+    "hero": "naoe",
+    "region": None,
+}
+
+
+class Store:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        with self._lock:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.executescript(SCHEMA)
+            self._db.commit()
+        self.session = self._open_session()
+
+    # Sessions --------------------------------------------------------------
+
+    def _open_session(self) -> int:
+        with self._lock:
+            cur = self._db.execute("INSERT INTO sessions(started) VALUES (?)", (time.time(),))
+            self._db.commit()
+            return int(cur.lastrowid)
+
+    def close_session(self) -> None:
+        with self._lock:
+            self._db.execute("UPDATE sessions SET ended=? WHERE id=?", (time.time(), self.session))
+            self._db.commit()
+
+    def session_started(self) -> float:
+        with self._lock:
+            row = self._db.execute("SELECT started FROM sessions WHERE id=?", (self.session,)).fetchone()
+            return float(row["started"])
+
+    # Key-value state -------------------------------------------------------
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def put(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO kv(key, value, ts) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, ts=excluded.ts",
+                (key, json.dumps(value, sort_keys=True), time.time()),
+            )
+            self._db.commit()
+
+    def progress(self) -> dict:
+        p = dict(DEFAULT_PROGRESS)
+        p.update(self.get("progress", {}))
+        return p
+
+    def put_progress(self, p: dict) -> None:
+        p = dict(p)
+        p["completed"] = sorted(set(p.get("completed", [])))
+        p["pending"] = [x for x in p.get("pending", []) if x not in set(p["completed"])]
+        self.put("progress", p)
+
+    # Readings and events ---------------------------------------------------
+
+    def add_reading(self, *, source: str, frame: str | None, result, ts: float | None = None) -> int:
+        r = result.reading
+        u = result.usage or {}
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO readings(ts, session, source, frame, screen, data, model, input_tokens, output_tokens,"
+                " cache_read, cache_write, cost, ms, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ts or time.time(),
+                    self.session,
+                    source,
+                    frame,
+                    r.screen if r else None,
+                    r.model_dump_json() if r else None,
+                    result.model,
+                    u.get("input_tokens"),
+                    u.get("output_tokens"),
+                    u.get("cache_read_input_tokens"),
+                    u.get("cache_creation_input_tokens"),
+                    result.cost_usd,
+                    result.ms,
+                    result.error,
+                ),
+            )
+            self._db.commit()
+            return int(cur.lastrowid)
+
+    def add_event(self, kind: str, data: dict | None = None, ts: float | None = None) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO events(ts, session, kind, data) VALUES (?,?,?,?)",
+                (ts or time.time(), self.session, kind, json.dumps(data or {}, sort_keys=True)),
+            )
+            self._db.commit()
+
+    def events(self, session: int | None = None, kinds: tuple[str, ...] | None = None) -> list[dict]:
+        sql = "SELECT ts, kind, data FROM events WHERE session=?"
+        args: list[Any] = [session or self.session]
+        if kinds:
+            sql += " AND kind IN (%s)" % ",".join("?" * len(kinds))
+            args.extend(kinds)
+        sql += " ORDER BY ts, id"
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        return [{"ts": r["ts"], "kind": r["kind"], **json.loads(r["data"] or "{}")} for r in rows]
+
+    def recent_readings(self, n: int = 20, session: int | None = None) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT ts, source, frame, screen, data, cost, ms, error FROM readings WHERE session=? "
+                "ORDER BY ts DESC, id DESC LIMIT ?",
+                (session or self.session, n),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["data"] = json.loads(d["data"]) if d["data"] else None
+            out.append(d)
+        return out
+
+    def session_cost(self, session: int | None = None) -> float:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(SUM(cost), 0) AS c FROM readings WHERE session=?", (session or self.session,)
+            ).fetchone()
+        return float(row["c"])

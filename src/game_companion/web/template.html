@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Shippori+Mincho:wght@600;700;800&display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mantine/core@9.9.1/styles.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3/dist/tabler-icons.min.css">
+<script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@19.3.1",
+    "react/jsx-runtime": "https://esm.sh/react@19.3.1/jsx-runtime",
+    "react-dom": "https://esm.sh/react-dom@19.3.1?external=react",
+    "react-dom/client": "https://esm.sh/react-dom@19.3.1/client?external=react",
+    "@mantine/hooks": "https://esm.sh/@mantine/hooks@9.9.1?external=react,react-dom",
+    "@mantine/core": "https://esm.sh/@mantine/core@9.9.1?external=react,react-dom,@mantine/hooks",
+    "htm": "https://esm.sh/htm@3.1.1"
+  }
+}
+</script>
+<style>
+{{STYLE}}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="module">
+import React, { useState, useEffect, useRef } from "react";
+import { createRoot } from "react-dom/client";
+import htm from "htm";
+import { MantineProvider, createTheme, Paper, Text, Title, Badge, Button, UnstyledButton, Tooltip, RingProgress, Progress, ScrollArea, SegmentedControl, Menu, Breadcrumbs, Kbd, Anchor, ActionIcon } from "@mantine/core";
+const html = htm.bind(React.createElement);
+{{SCRIPT}}
+</script>
+</body>
+</html>
