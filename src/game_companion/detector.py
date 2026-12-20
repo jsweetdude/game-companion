@@ -40,8 +40,13 @@ def _box(a: np.ndarray, b) -> np.ndarray:
     return a[y0:y1, x0:x1]
 
 
+BAR = (430, 26, 850, 52)
+
+
 def scores(a: np.ndarray) -> dict:
-    tabs = {k: float(np.percentile(_box(a, b), 97)) for k, b in TABS.items()}
+    # Relative to the bar's own background, so a dimmer or brighter picture changes nothing.
+    floor = float(np.median(_box(a, BAR)))
+    tabs = {k: float(np.percentile(_box(a, b), 97)) - floor for k, b in TABS.items()}
     badges = [float(np.percentile(_box(a, b), 95)) - float(np.median(_box(a, b))) for b in BADGES]
     return {"tabs": tabs, "badges": badges}
 
@@ -50,12 +55,13 @@ def tab_of(a: np.ndarray) -> str | None:
     """The open menu tab, or None for gameplay and anything else."""
     s = scores(a)
     # Calibrated on John's screenshots (2026-12-20): on menus both badges score 128-146 and
-    # gameplay scores near 0 on at least one; the open tab beats the rest by 46 or more.
-    if min(s["badges"]) < 100:
+    # gameplay near 0 on at least one; the open tab beats the next by 46 or more. The margins
+    # below leave room for a picture 30% dimmer.
+    if min(s["badges"]) < 60:
         return None
     ranked = sorted(s["tabs"].items(), key=lambda kv: kv[1], reverse=True)
     (best, top), (_, second) = ranked[0], ranked[1]
-    if top < 140 or top - second < 35:
+    if top < 60 or top < 1.25 * max(second, 1) or top - second < 25:
         return None
     return best
 
@@ -65,7 +71,9 @@ class Detector:
     """Two matching frames in a row, then at most one trigger per screen per cooldown."""
 
     cooldown_s: float = 20.0
+    rearm_frames: int = 3  # frames away from the menus before a menu may trigger again
     last: str | None = None
+    away: int = 0
     fired: dict = field(default_factory=dict)
 
     def feed(self, frame: bytes, now: float | None = None) -> str | None:
@@ -77,6 +85,10 @@ class Detector:
             self.fired[tab] = now
             trigger = tab
         if tab is None:
-            self.fired.clear()  # left the menus: the next visit triggers again
+            self.away += 1
+            if self.away >= self.rearm_frames:
+                self.fired.clear()  # really left the menus (not a pop-up's flicker): the next visit triggers again
+        else:
+            self.away = 0
         self.last = tab
         return trigger

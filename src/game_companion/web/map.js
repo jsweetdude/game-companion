@@ -55,7 +55,8 @@ function RegionChip() {
 }
 
 function viewFor(crop, gp, aspect) {
-  if (crop === "Region" || !REAL_MAP.you) return { x: 0, y: 0, w: REAL_MAP.w, h: REAL_MAP.h };
+  // The whole capture whenever John's arrow or the goal is not found (decisions.md, 2026-12-20).
+  if (crop === "Region" || !REAL_MAP.you || !gp) return { x: 0, y: 0, w: REAL_MAP.w, h: REAL_MAP.h };
   const a = REAL_MAP.you, b = gp || { x: a.x + 60, y: a.y - 40 };
   const pad = 230, R = Math.min(4, Math.max(1.2, aspect || 2.3)), minW = 1100;
   let x0 = Math.min(a.x, b.x) - pad, x1 = Math.max(a.x, b.x) + pad;

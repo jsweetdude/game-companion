@@ -107,6 +107,9 @@ class Hub:
         self.view = View(kb, store, self.matcher)
         self.clients: set[WebSocket] = set()
         self.pending: tuple[bytes, dict] | None = None
+        self.triggered: tuple[bytes, dict] | None = None  # a menu frame the detector flagged; never overwritten by routine frames
+        self.map_pending: tuple[bytes, float] | None = None
+        self.locating = False
         self.wake = asyncio.Event()
         self.read_lock = asyncio.Lock()
         self.last_read = 0.0
@@ -416,22 +419,30 @@ class Hub:
             return None
 
     async def worker(self) -> None:
+        """Read the flagged menu frame as soon as the trigger gap allows, else the newest routine frame each interval."""
         while True:
             await self.wake.wait()
             self.wake.clear()
-            if self.pending is None:
-                continue
-            frame, meta = self.pending
-            gap = TRIGGER_MIN_GAP_S if meta.get("trigger") else max(self.settings.interval_s - 1.0, 0)
-            wait = self.last_read + gap - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)  # a newer frame may arrive meanwhile; the newest is read
-                frame, meta = self.pending or (frame, meta)
-            self.pending = None
-            try:
-                await self.read_one(frame, meta)
-            except Exception:
-                log.exception("frame read failed; waiting for the next frame")
+            while self.pending or self.triggered:
+                gap = TRIGGER_MIN_GAP_S if self.triggered else max(self.settings.interval_s - 1.0, 0)
+                wait = self.last_read + gap - time.monotonic()
+                if wait > 0:
+                    try:
+                        await asyncio.wait_for(self.wake.wait(), timeout=wait)  # a trigger may arrive: re-plan
+                        self.wake.clear()
+                        continue
+                    except asyncio.TimeoutError:
+                        pass
+                if self.triggered:
+                    frame, meta = self.triggered
+                    self.triggered = None
+                else:
+                    frame, meta = self.pending
+                    self.pending = None
+                try:
+                    await self.read_one(frame, meta)
+                except Exception:
+                    log.exception("frame read failed; waiting for the next frame")
 
     async def read_one(self, frame: bytes, meta: dict) -> ReadResult | None:
         """The one way a frame gets read. Returns None when reading is off or paused."""
@@ -446,18 +457,22 @@ class Hub:
                 await self._pause("API credit is too low, so reading is paused.")
                 return None
             except CapReached as e:
-                log.error(str(e))
-                await self._pause("This run's spending cap is reached, so reading is paused.")
-                return None
+                cap = self.reader.cap
+                if cap is None or cap.spent >= cap.cap - 0.004:
+                    log.error(str(e))
+                    await self._pause("This run's spending cap is reached, so reading is paused.")
+                return None  # money held by a call in flight: skip this frame, the next one may fit
             self.store.add_reading(source=meta.get("source", "capture"), frame=None, result=result, ts=ts)
             if result.error:
                 log.warning("read failed: %s", result.error)
             if result.reading:
                 if result.reading.screen == "world_map":
-                    jpeg = await asyncio.to_thread(self._save_map, frame, ts)
-                    if self.mapfinder and time.monotonic() - self.last_locate >= MAP_LOCATE_GAP_S:
-                        self.last_locate = time.monotonic()
-                        self.spawn(self.locate(jpeg, ts))
+                    tracked = self.matcher.mission(result.reading.tracker_title) if result.reading.tracker_title else None
+                    jpeg = await asyncio.to_thread(self._save_map, frame, ts, tracked)
+                    if self.mapfinder:
+                        self.map_pending = (jpeg, ts)
+                        if not self.locating:
+                            self.spawn(self.locate_loop())
                 outcome = self.rules.apply(result.reading, ts)
                 if not self.recapped and meta.get("source") == "capture":
                     self.recapped = True  # after the first good reading, so the recap knows the screen
@@ -476,12 +491,28 @@ class Hub:
         log.error(why)
         await self.broadcast()
 
-    def _save_map(self, frame: bytes, ts: float) -> bytes:
+    def _save_map(self, frame: bytes, ts: float, tracked: str | None = None) -> bytes:
         jpeg = prepare_jpeg(frame, 1080)  # the map keeps full detail for the panel and the locate call
         _write_atomic(self.settings.frames_dir / "map.jpg", jpeg)
         w, h = Image.open(io.BytesIO(jpeg)).size
-        self.store.put("map_frame", {"ts": ts, "w": w, "h": h})
+        # The quest the map's own tracker showed: its marker belongs to that quest, not whatever is tracked later.
+        self.store.put("map_frame", {"ts": ts, "w": w, "h": h, "mission_id": tracked})
         return jpeg
+
+    async def locate_loop(self) -> None:
+        """One locate at a time, always for the newest map, no more often than the gap allows."""
+        self.locating = True
+        try:
+            while self.map_pending:
+                wait = self.last_locate + MAP_LOCATE_GAP_S - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                jpeg, ts = self.map_pending
+                self.map_pending = None
+                self.last_locate = time.monotonic()
+                await self.locate(jpeg, ts)
+        finally:
+            self.locating = False
 
     async def locate(self, jpeg: bytes, ts: float) -> None:
         """Find John's arrow and the tracked marker on the map just saved, for the panel's crop."""
@@ -631,7 +662,10 @@ def create_app(
             if result is None:
                 raise HTTPException(503, hub.warning or "Reading is paused.")
             return JSONResponse({"ok": True, "error": result.error})
-        hub.pending = (data, meta)
+        if meta.get("trigger"):
+            hub.triggered = (data, meta)
+        else:
+            hub.pending = (data, meta)
         hub.wake.set()
         return JSONResponse({"ok": True, "paused": hub.paused})
 

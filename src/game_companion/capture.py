@@ -7,8 +7,10 @@ service, and can record every frame to a folder for a replay at the desk.
 
 from __future__ import annotations
 
+import queue
 import re
 import subprocess
+import threading
 import sys
 import time
 import urllib.error
@@ -85,6 +87,46 @@ def post_frame(server: str, jpeg: bytes, ts: float, trigger: str | None = None, 
         return False
 
 
+class Sender:
+    """Posts frames from a background thread, so a slow upload never stalls capture.
+
+    Keeps the newest routine frame and every menu trigger; a routine frame waiting
+    when a newer one arrives is dropped."""
+
+    def __init__(self, server: str, key: str | None):
+        self.server, self.key = server, key
+        self.q: queue.Queue = queue.Queue(maxsize=4)
+        self.sent = self.failed = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def put(self, jpeg: bytes, ts: float, trigger: str | None) -> None:
+        try:
+            self.q.put_nowait((jpeg, ts, trigger))
+        except queue.Full:
+            try:
+                old = self.q.get_nowait()
+                if old[2]:  # keep a trigger over a routine frame
+                    self.q.put_nowait(old)
+                    return
+            except queue.Empty:
+                pass
+            try:
+                self.q.put_nowait((jpeg, ts, trigger))
+            except queue.Full:
+                pass
+
+    def _run(self) -> None:
+        while True:
+            jpeg, ts, trigger = self.q.get()
+            if post_frame(self.server, jpeg, ts, trigger=trigger, key=self.key):
+                self.sent += 1
+                self.failed = 0
+            else:
+                self.failed += 1
+                if self.failed in (1, 10):
+                    print("The companion service isn't answering. Is `game-companion serve` running?", file=sys.stderr)
+
+
 def run(
     device: str = "USB3.0 Video",
     server: str = "http://127.0.0.1:8765",
@@ -105,40 +147,41 @@ def run(
     if record:
         record.mkdir(parents=True, exist_ok=True)
     detector = Detector() if detect and send else None
-    take_fps = max(fps, 3.0) if detector else fps  # the detector looks three times a second
+    detect_fps = 3.0
+    take_fps = max(fps, detect_fps) if detector else fps
+    sender = Sender(server, key) if send else None
     cmd = ffmpeg_cmd(device, width, height, 30, take_fps)
     print(f"Capturing {device} at {width}x{height}, {fps} frame(s) a second." + (f" Recording to {record}." if record else ""))
     if send:
         print(f"Sending a frame every {interval:g} s to {server}. Press Ctrl-C to stop.")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    last_sent = last_recorded = 0.0
-    sent = recorded = failed = frames = triggers = 0
+    next_send = next_record = next_detect = 0.0
+    recorded = frames = triggers = 0
+    sent = 0
     try:
         for jpeg in jpeg_frames(proc.stdout):
             now = time.time()
             frames += 1
-            if record and now - last_recorded >= 1.0 / fps:
+            mono = time.monotonic()
+            # Each job keeps its own schedule, a small tolerance so frame jitter never skips one.
+            if record and mono >= next_record - 0.05:
                 (record / f"{now:.3f}.jpg").write_bytes(jpeg)
                 recorded += 1
-                last_recorded = now
+                next_record = max(next_record + 1.0 / fps, mono)
             trigger = None
-            if detector:
+            if detector and mono >= next_detect - 0.05:
+                next_detect = max(next_detect + 1.0 / detect_fps, mono)
                 try:
                     trigger = detector.feed(jpeg, now)
                 except Exception:
                     trigger = None  # a frame the detector can't read is just not a trigger
-            if send and (trigger or now - last_sent >= interval):
+            if sender and (trigger or mono >= next_send - 0.05):
                 triggers += bool(trigger)
-                if post_frame(server, jpeg, now, trigger=trigger, key=key):
-                    sent += 1
-                    failed = 0
-                else:
-                    failed += 1
-                    if failed in (1, 10):
-                        print("The companion service isn't answering. Is `game-companion serve` running?", file=sys.stderr)
-                last_sent = now
+                sender.put(jpeg, now, trigger)
+                if not trigger:
+                    next_send = max(next_send + interval, mono)
             if frames % max(1, round(60 * take_fps)) == 0:
-                print(f"  sent {sent} ({triggers} for menus), recorded {recorded}", flush=True)
+                print(f"  sent {sender.sent if sender else 0} ({triggers} for menus), recorded {recorded}", flush=True)
     except KeyboardInterrupt:
         stopped_by_john = True
     else:
@@ -155,5 +198,5 @@ def run(
         else:
             print("Check the card's USB cable, then run this again.", file=sys.stderr)
         return 1
-    print(f"Stopped. Sent {sent} frames, recorded {recorded}.")
+    print(f"Stopped. Sent {sender.sent if sender else 0} frames, recorded {recorded}.")
     return 0

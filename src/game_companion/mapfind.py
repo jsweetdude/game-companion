@@ -18,6 +18,7 @@ from .costs import PRICES, SpendingCap, cost_of, require_price
 from .reader import CreditTooLow, is_low_credit
 
 MODEL = "claude-sonnet-5-5"
+MAX_OUT = 600
 
 PROMPT = """\
 This is the World map screen of Assassin's Creed Shadows, {w}x{h} pixels.
@@ -43,16 +44,17 @@ class MapFinder:
         require_price(model)
         self.cap = cap
         self.model = model
-        self.client = client or anthropic.Anthropic(max_retries=1, timeout=60.0)
+        # No automatic retries: a lost reply may still have been billed, and the reservation covers one call and a fallback.
+        self.client = client or anthropic.Anthropic(max_retries=0, timeout=60.0)
 
     def find(self, jpeg: bytes, w: int, h: int) -> tuple[MapPoints | None, float]:
         price = PRICES[self.model]
-        worst = 2 * ((5000 * price.input) + 400 * price.output) / 1_000_000
+        worst = 2 * ((5000 * price.cache_write) + MAX_OUT * price.output) / 1_000_000
         held = self.cap.reserve(worst) if self.cap else 0.0
         try:
             resp = self.client.beta.messages.parse(
                 model=self.model,
-                max_tokens=600,
+                max_tokens=MAX_OUT,
                 output_config={"effort": "medium"},
                 output_format=MapPoints,
                 betas=["server-side-fallback-2026-07-01"],

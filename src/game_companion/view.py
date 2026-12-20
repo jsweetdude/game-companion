@@ -522,7 +522,7 @@ class View:
             marker = found.get("marker") if fresh else None
             points, goal_point = [], {}
             # The marker is the game's tracked quest: tie it to the goal only when the tracker shows the goal.
-            if marker and goal and tracker.get("mission_id") == goal:
+            if marker and goal and last.get("mission_id") == goal:
                 points = [{"id": "tracked", "x": marker["x"], "y": marker["y"], "name": "Tracked quest", "note": "Your goal's marker on the map."}]
                 goal_point = {goal: "tracked"}
             return {
