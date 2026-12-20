@@ -45,7 +45,9 @@ Open <http://127.0.0.1:8765> in Chrome.
 
 **Saying what you're doing.** "I'm going to clear Katano Castle" or "let's do the farmer quest" makes that the goal: a real objective when one fits, otherwise a Custom goal under "Your goals". A new goal gets tips written for it from the spoiler-gated records. Finishing a mission (confirmed by card and tracker) gets a one-line hand-off to the next, and the first frame of a session gets a short recap; both are spoken only when the frame shows no fight, cutscene or dialogue. When the service stops it writes a plain record of the session to `GC_DATA_DIR/sessions`.
 
-**Nudges** (`GC_NUDGES=1`, off by default): after five minutes off course, at most once every ten, the companion suggests heading back, switching goals or naming a new one. They stay off until a recorded session shows the on-course check agrees with you; `replay` reports how many would have fired. `game-companion devices` lists the cameras macOS sees if the card's name differs from "USB3.0 Video".
+**Nudges** (`GC_NUDGES=1`, off by default): after five minutes off course, at most once every ten, the companion suggests heading back, switching goals or naming a new one. They stay off until a recorded session shows the on-course check agrees with you; `replay` reports how many would have fired. **Menus and the map.** The capture program watches three frames a second for the game's menu tab bar and, when the World map, Inventory or Objectives has been open for two frames in a row, sends that frame for an immediate read, so a map opened for a few seconds isn't missed between the 10-second reads. It looks only at the tab bar's pixels; it reads no text and costs nothing. Each new map frame then gets one Sonnet call that finds your arrow and the tracked quest's marker, and the map panel crops your own map to them; when it can't find you, it shows the whole map. `capture --no-detect` turns the detector off. A fast-travel loading screen isn't detected yet: none of the reference screenshots show one.
+
+`game-companion devices` lists the cameras macOS sees if the card's name differs from "USB3.0 Video".
 
 ## Measuring
 
