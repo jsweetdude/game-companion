@@ -46,6 +46,19 @@ CREATE TABLE IF NOT EXISTS kv (
     value TEXT NOT NULL,
     ts REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS calls (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    session INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read INTEGER,
+    cache_write INTEGER,
+    cost REAL,
+    ms INTEGER
+);
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY,
     started REAL NOT NULL,
@@ -213,9 +226,18 @@ class Store:
             out.append(d)
         return out
 
+    def add_call(self, kind: str, model: str, usage: dict, cost: float, ms: int) -> None:
+        """A model call other than a frame read (a question, an event)."""
+        self._write(
+            "INSERT INTO calls(ts, session, kind, model, input_tokens, output_tokens, cache_read, cache_write, cost, ms)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (time.time(), self.session, kind, model, usage.get("input_tokens"), usage.get("output_tokens"),
+             usage.get("cache_read_input_tokens"), usage.get("cache_creation_input_tokens"), cost, ms),
+        )
+
     def session_cost(self, session: int | None = None) -> float:
+        sid = session or self.session
         with self._lock:
-            row = self._db.execute(
-                "SELECT COALESCE(SUM(cost), 0) AS c FROM readings WHERE session=?", (session or self.session,)
-            ).fetchone()
-        return float(row["c"])
+            a = self._db.execute("SELECT COALESCE(SUM(cost), 0) AS c FROM readings WHERE session=?", (sid,)).fetchone()
+            b = self._db.execute("SELECT COALESCE(SUM(cost), 0) AS c FROM calls WHERE session=?", (sid,)).fetchone()
+        return float(a["c"]) + float(b["c"])

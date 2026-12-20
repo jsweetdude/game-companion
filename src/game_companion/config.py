@@ -30,6 +30,9 @@ class Settings:
     # Hard spending cap for one server run, in US dollars.
     session_cap_usd: float = field(default_factory=lambda: float(os.environ.get("GC_CAP_USD", "3.00")))
 
+    # Speech in (local Whisper) for spoken questions.
+    voice: bool = field(default_factory=lambda: os.environ.get("GC_VOICE", "1") != "0")
+
     host: str = field(default_factory=lambda: os.environ.get("GC_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(os.environ.get("GC_PORT", "8765")))
 

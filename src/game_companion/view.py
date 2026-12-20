@@ -280,7 +280,7 @@ class View:
             "suggested": m["id"] in suggested,
             "step": self._step(m, tracker),
             "lvl": lvl,
-            "mins": ordering.mission_minutes(m),
+            "mins": ordering.mission_minutes(self.kb.missions.get(m["id"], m)),  # a count of steps, not their text
             "where": (m.get("location") or {}).get("landmark"),
             "region": self.kb.region_name(region_id),
             "regionId": region_id,

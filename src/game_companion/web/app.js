@@ -112,6 +112,13 @@ function AppA() {
   const [sel, setSel] = useState(null);
   const [box, setBoxLocal] = useState(null);
   const saving = useRef(0);
+  const [chat, setChat] = useState(false);
+  useHoldToTalk(ready && !chat);
+  useEffect(() => {
+    const k = e => { if (e.key === "/" && !/INPUT|TEXTAREA/.test(e.target.tagName)) { e.preventDefault(); setChat(true); } };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, []);
   // The server's goal and plan win, except while a change John just made is being saved.
   useEffect(() => { if (ready && saving.current === 0) { setSel(SERVER_GOAL); setBoxLocal(SERVER_PLAN); } }, [ready, version]);
   const save = (url, body) => {
@@ -129,7 +136,7 @@ function AppA() {
   const plan = makePlan(ids, box);
   const onSelect = id => { if (selectable(id)) { setSel(id); save("/api/goal", { id }); } };
   const setBox = m => { setBoxLocal(m); save("/api/plan", { minutes: m }); };
-  const p = { th: TH_A, sel, box, plan, onSelect, version };
+  const p = { th: TH_A, sel, box, plan, onSelect, version, openChat: () => setChat(true) };
   return html`
     <${MantineProvider} theme=${THEME_A} forceColorScheme="dark">
       <div className="shell">
@@ -144,6 +151,7 @@ function AppA() {
           </div>
         </div>
       </div>
+      <${ChatDrawer} opened=${chat} onClose=${() => setChat(false)} />
     </${MantineProvider}>`;
 }
 

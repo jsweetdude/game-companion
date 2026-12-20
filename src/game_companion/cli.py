@@ -22,7 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--device", default="USB3.0 Video")
     c.add_argument("--server", default=None)
     c.add_argument("--size", default="1920x1080", choices=["1920x1080", "1280x720"])
-    c.add_argument("--interval", type=float, default=None, help="Seconds between frames sent for reading.")
+    c.add_argument("--interval", type=float, default=1.0, help="Seconds between frames sent; the service reads one every GC_INTERVAL.")
     c.add_argument("--record", type=Path, help="Also save every frame (1 a second) to this folder.")
     c.add_argument("--fps", type=float, default=1.0, help="Frames a second taken from the card.")
     c.add_argument("--no-send", action="store_true", help="Record only; send nothing.")
@@ -64,6 +64,10 @@ def main(argv: list[str] | None = None) -> int:
     lk = sub.add_parser("leaktest", help="Ask Sonnet leading questions through the spoiler gate and score the answers.")
     lk.add_argument("--cap", type=float, default=1.0)
 
+    vt = sub.add_parser("voicetest", help="Time spoken questions to the first word, and compare the planner's harnesses.")
+    vt.add_argument("--sdk", action="store_true", help="Also time the Agent SDK (needs `uv sync --extra harness`).")
+    vt.add_argument("--cap", type=float, default=0.6)
+
     args = ap.parse_args(argv)
     st = config.load()
     return COMMANDS[args.cmd](st, args)
@@ -89,7 +93,7 @@ def cmd_capture(st: config.Settings, args) -> int:
 
     w, h = (int(x) for x in args.size.split("x"))
     server = args.server or f"http://127.0.0.1:{st.port}"
-    return run(args.device, server, w, h, args.interval or st.interval_s, args.record, args.fps, not args.no_send, args.key)
+    return run(args.device, server, w, h, args.interval, args.record, args.fps, not args.no_send, args.key)
 
 
 def cmd_devices(st: config.Settings, args) -> int:
@@ -215,7 +219,23 @@ def cmd_leaktest(st: config.Settings, args) -> int:
     return 0 if report["final_leaks"] == 0 else 1
 
 
+def cmd_voicetest(st: config.Settings, args) -> int:
+    from .voicetest import run
+
+    kb, store = _kb_store(st)
+    prog, tracker = store.progress(), store.get("tracker") or {}
+    goal = (store.get("goal") or {}).get("id")
+    store.close_session()
+    report = run(kb, prog, tracker, goal, st.reports_dir, args.cap, args.sdk)
+    rows = report.pop("rows")
+    print(json.dumps(report, indent=1))
+    for r in rows:
+        print(f"  stt {r['stt_ms']:>5} ms  plain {r['plain_first_ms']}  sdk {r.get('sdk_first_ms')}  | heard: {r['heard']}")
+    return 0
+
+
 COMMANDS = {
+    "voicetest": cmd_voicetest,
     "leaktest": cmd_leaktest,
     "serve": cmd_serve,
     "capture": cmd_capture,

@@ -39,12 +39,16 @@ Terminal tab 2 (Terminal.app, for the camera prompt):
 uv run game-companion capture
 ```
 
-Open <http://127.0.0.1:8765> in Chrome. `game-companion devices` lists the cameras macOS sees if the card's name differs from "USB3.0 Video".
+Open <http://127.0.0.1:8765> in Chrome.
+
+**Asking.** Hold Space (or hold "Hold to talk") and speak; release to send. The answer's first sentences are spoken in the Mac's own voice as they arrive, and any list or detail goes to the conversation drawer. Press `/` or the chat button to open the drawer and type a question instead; typed answers are shown, not spoken. Each question goes to Sonnet with the frame on screen now, what the companion knows of your state, the last few exchanges and only the knowledge-base records the spoiler gate allows. Speech-to-text runs on this Mac with the small Whisper model already in the Hugging Face cache; nothing is downloaded. Set `GC_VOICE=0` to turn speech off. `game-companion devices` lists the cameras macOS sees if the card's name differs from "USB3.0 Video".
 
 ## Measuring
 
 - `game-companion measure <folder> --answers answers.json` reads every image at 720p and 1080p through the API and scores the fields against an answer sheet keyed by file name, counting invented values separately.
 - `game-companion capture --record <folder> --no-send` records one frame a second. `game-companion replay <folder> --goal <mission id>` runs that recording through the reader and the rules into its own store and reports tracker changes, completions held for confirmation, on-course states, cost per hour and how often Sonnet would be called.
+
+- `game-companion voicetest` speaks five questions with macOS `say`, transcribes them with Whisper and asks the planner, reporting the time from the end of a question to the first sentence of its answer. `--sdk` (after `uv sync --extra harness`) times the same questions through the Claude Agent SDK too, billed to the same Console organization.
 
 Reports go to `GC_DATA_DIR/reports`.
 

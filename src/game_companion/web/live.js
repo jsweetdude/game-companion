@@ -50,7 +50,11 @@ function useLive() {
     let ws = null, stop = false, retry = null;
     const connect = () => {
       ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
-      ws.onmessage = ev => { applySnapshot(JSON.parse(ev.data)); setReady(true); setVersion(v => v + 1); };
+      ws.onmessage = ev => {
+        const m = JSON.parse(ev.data);
+        if (m.type === "state") { applySnapshot(m.data); setReady(true); setVersion(v => v + 1); }
+        else Talk.onMessage(m);
+      };
       ws.onclose = () => { if (!stop) retry = setTimeout(connect, 2000); };
     };
     connect();

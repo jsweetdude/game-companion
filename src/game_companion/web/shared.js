@@ -372,10 +372,6 @@ function NextSteps({ p, ids, box, setBox }) {
     </${Paper}>`;
 }
 
-function TalkButton() {
-  return html`<${Button} size="compact-sm" disabled leftSection=${html`<${Icon} name="microphone" size=${15} />`} rightSection=${html`<${Kbd} size="xs">Space</${Kbd}>`}>Hold to talk</${Button}>`;
-}
-
 function TipsPanel({ goal, p }) {
   const t = TIPS[goal.it.id] || { rows: [] };
   const sources = t.sources && t.sources.length ? t.sources : null;
@@ -386,7 +382,10 @@ function TipsPanel({ goal, p }) {
           <${Icon} name="alert-circle" size=${18} />
           <${Title} order=${4} className="panel-title" style=${{ whiteSpace: "nowrap" }}>Tips for current objective</${Title}>
         </div>
-        <${TalkButton} />
+        <div style=${{ display: "flex", gap: 6, alignItems: "center" }}>
+          <${ChatButton} onOpen=${p.openChat} />
+          <${TalkButton} />
+        </div>
       </div>
       <div style=${{ display: "flex", alignItems: "center", gap: 8, marginTop: 4, marginBottom: 10 }}>
         <${Text} size="sm" c="dimmed" truncate="end">${goal.it.name}${goal.it.where ? " · " + goal.it.where : ""}</${Text}>

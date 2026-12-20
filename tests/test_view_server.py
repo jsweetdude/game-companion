@@ -108,7 +108,9 @@ def test_server_end_to_end(kb, store, tmp_path):
         assert c.post("/api/plan", json={"minutes": 60}).status_code == 200
         assert c.get("/assets/..%2Fsecret.txt").status_code == 404
         with c.websocket_connect("/ws") as ws:
-            assert json.loads(ws.receive_text())["goal"] == "mission.side-a"
+            first = json.loads(ws.receive_text())
+            assert first["type"] == "state" and first["data"]["goal"] == "mission.side-a"
+            assert json.loads(ws.receive_text())["type"] == "chat"
     assert store.session_cost() > 0
 
 
@@ -164,3 +166,59 @@ def test_oversized_frame_is_refused(kb, store, tmp_path):
     with TestClient(create_app(settings, kb, store, None)) as c:
         r = c.post("/api/frame", content=b"x" * 10, headers={"Content-Length": "999999999"})
         assert r.status_code == 413
+
+
+class FakePlanner:
+    model = "claude-sonnet-5-5"
+
+    def __init__(self):
+        self.calls = []
+
+    def ask(self, q, gate, checker, goal=None, state=None, history=(), frame_jpeg=None, on_sentence=None, effort="low"):
+        from game_companion.planner import Answer
+
+        self.calls.append({"q": q, "goal": goal, "state": state, "history": list(history), "frame": frame_jpeg})
+        if on_sentence:
+            on_sentence("Hunt One is next.")
+        return Answer(spoken="Hunt One is next.", detail="- Go to the Old Mill.", blocked=False, ms_first_sentence=900, ms_total=1500, cost_usd=0.01, usage={"input_tokens": 100})
+
+
+class FakeEars:
+    def hear(self, audio):
+        from game_companion.voice import Heard
+
+        return Heard("what next" if audio else "", 120, 1.5)
+
+
+def _drain(ws, until):
+    for _ in range(20):
+        m = json.loads(ws.receive_text())
+        if m["type"] == until[0] and (len(until) < 2 or until[1](m)):
+            return m
+    raise AssertionError("message never came")
+
+
+def test_typed_and_spoken_questions(kb, store, tmp_path):
+    seed(store)
+    settings = Settings(vault_dir=tmp_path / "vault", data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    planner = FakePlanner()
+    app = create_app(settings, kb, store, None, planner=planner, ears=FakeEars())
+    with TestClient(app) as c:
+        with c.websocket_connect("/ws") as ws:
+            _drain(ws, ("chat",))
+            r = c.post("/api/ask", json={"text": "What next?"})
+            assert r.status_code == 200
+            s1 = _drain(ws, ("sentence",))
+            assert s1["sentence"] == "Hunt One is next." and s1["speak"] is False  # typed: shown, not spoken
+            done = _drain(ws, ("answer", lambda m: m["turn"]["state"] == "done"))
+            assert done["turn"]["detail"] == "- Go to the Old Mill."
+            r = c.post("/api/ask/audio", content=b"fake-audio", headers={"Content-Type": "audio/webm"})
+            assert r.json()["heard"] == "what next"
+            s2 = _drain(ws, ("sentence",))
+            assert s2["speak"] is True  # spoken question: spoken answer
+            _drain(ws, ("answer", lambda m: m["turn"]["state"] == "done"))
+        assert c.post("/api/ask", json={"text": "  "}).status_code == 400
+    assert planner.calls[1]["history"][0]["q"] == "What next?"  # follow-ups see the last exchange
+    assert store.session_cost() >= 0.02
+    assert [e["q"] for e in store.events(kinds=("qa",))] == ["What next?", "what next"]

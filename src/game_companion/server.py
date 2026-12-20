@@ -19,6 +19,7 @@ import json
 import logging
 import secrets
 import time
+import uuid
 from contextlib import asynccontextmanager
 from importlib import resources
 
@@ -30,14 +31,20 @@ from .config import Settings
 from .costs import CapReached, SpendingCap
 from .kb import KnowledgeBase
 from .match import Matcher
-from .reader import CreditTooLow, FrameReader, ReadResult, prepare_jpeg
+from .planner import Planner
+from .reader import BadFrame, CreditTooLow, FrameReader, ReadResult, prepare_jpeg
 from .rules import Rules
 from .store import Store
+from .spoilers import Gate
 from .view import View
+from .voice import Ears, VoiceUnavailable
 
 log = logging.getLogger("companion")
 
-WEB_PARTS = ["live.js", "shared.js", "map.js", "app.js"]
+WEB_PARTS = ["live.js", "shared.js", "talk.js", "map.js", "app.js"]
+FRAME_FRESH_S = 20  # a frame older than this is not "what's on screen now"
+HISTORY_TURNS = 4
+MAX_AUDIO_BYTES = 10_000_000
 TRIGGER_MIN_GAP_S = 3.0
 MAX_FRAME_BYTES = 12_000_000
 STALE_CHECK_S = 15
@@ -55,8 +62,23 @@ def build_page() -> str:
 class Hub:
     """Holds the moving parts the routes share."""
 
-    def __init__(self, settings: Settings, kb: KnowledgeBase, store: Store, reader: FrameReader | None):
+    def __init__(
+        self,
+        settings: Settings,
+        kb: KnowledgeBase,
+        store: Store,
+        reader: FrameReader | None,
+        planner: Planner | None = None,
+        ears: Ears | None = None,
+    ):
         self.settings = settings
+        self.planner = planner
+        self.ears = ears
+        self.chat: list[dict] = [
+            {k: e.get(k) for k in ("id", "q", "spoken", "detail", "source", "ts", "error")} | {"state": "done"}
+            for e in store.events(kinds=("qa",))
+        ]
+        self.ask_lock = asyncio.Lock()
         self.kb = kb
         self.store = store
         self.reader = reader
@@ -91,9 +113,13 @@ class Hub:
             self.store.add_event("goal", {"goal_id": gid})
 
     async def broadcast(self) -> None:
+        if self.clients:
+            await self.send({"type": "state", "data": self.snapshot()})
+
+    async def send(self, message: dict) -> None:
         if not self.clients:
             return
-        msg = json.dumps(self.snapshot())
+        msg = json.dumps(message)
         dead = []
         for ws in list(self.clients):
             try:
@@ -102,6 +128,78 @@ class Hub:
                 dead.append(ws)
         for ws in dead:
             self.clients.discard(ws)
+
+    # Questions -----------------------------------------------------------------
+
+    def new_turn(self, text: str, source: str) -> dict:
+        turn = {"id": uuid.uuid4().hex[:12], "q": text, "spoken": "", "detail": None, "source": source, "ts": time.time(), "state": "thinking", "error": None}
+        self.chat.append(turn)
+        return turn
+
+    async def answer(self, turn: dict) -> None:
+        """Answer one question with the gated planner, streaming sentences to the page."""
+        loop = asyncio.get_running_loop()
+        speak = turn["source"] == "voice"
+
+        def on_sentence(sentence: str) -> None:
+            msg = {"type": "sentence", "id": turn["id"], "sentence": sentence, "speak": speak}
+            asyncio.run_coroutine_threadsafe(self.send(msg), loop)
+
+        async with self.ask_lock:
+            if self.planner is None or self.paused:
+                turn.update(state="done", error=self.warning or "Questions need the API; the companion is running without it.")
+                await self.send({"type": "answer", "turn": turn})
+                return
+            prog = self.store.progress()
+            tracker = self.store.get("tracker") or {}
+            gate = Gate(self.kb, prog, tracker)
+            checker = self.view.checker(gate)
+            goal = (self.store.get("goal") or {}).get("id")
+            place = self.store.get("place") or {}
+            state = {
+                "goal": (self.kb.get(goal) or {}).get("name") if goal else None,
+                "tracker": tracker.get("title"),
+                "tracker_step": tracker.get("step"),
+                "compass_m": tracker.get("distance_m"),
+                "last_place": place.get("name"),
+                "screen": (self.store.get("screen") or {}).get("screen"),
+            }
+            history = [
+                {"q": t["q"], "a": (t["spoken"] or "") + ("\n" + t["detail"] if t.get("detail") else "")}
+                for t in self.chat
+                if t is not turn and t.get("state") == "done" and t.get("spoken") and not t.get("error")
+            ][-HISTORY_TURNS:]
+            frame = await asyncio.to_thread(self._fresh_frame)
+            try:
+                ans = await asyncio.to_thread(
+                    self.planner.ask, turn["q"], gate, checker, goal, state, history, frame, on_sentence
+                )
+            except CreditTooLow:
+                await self._pause("API credit is too low, so reading and questions are paused.")
+                turn.update(state="done", error="API credit is too low.")
+            except CapReached:
+                await self._pause("This run's spending cap is reached, so reading and questions are paused.")
+                turn.update(state="done", error="Spending cap reached.")
+            except Exception as e:  # network, API errors: the next question may work
+                log.exception("question failed")
+                turn.update(state="done", error=f"Couldn't answer that ({type(e).__name__}). Try again.")
+            else:
+                turn.update(state="done", spoken=ans.spoken, detail=ans.detail, ms_first=ans.ms_first_sentence, blocked=ans.blocked)
+                self.store.add_call("question", self.planner.model, ans.usage, ans.cost_usd, ans.ms_total)
+            self.store.add_event(
+                "qa",
+                {k: turn.get(k) for k in ("id", "q", "spoken", "detail", "source", "ts", "error", "ms_first", "blocked")},
+            )
+        await self.send({"type": "answer", "turn": turn})
+
+    def _fresh_frame(self) -> bytes | None:
+        path = self.settings.frames_dir / "latest.jpg"
+        if not self.last_frame_ts or time.time() - self.last_frame_ts > FRAME_FRESH_S or not path.exists():
+            return None
+        try:
+            return prepare_jpeg(path.read_bytes(), 720)
+        except BadFrame:
+            return None
 
     async def worker(self) -> None:
         while True:
@@ -175,13 +273,25 @@ class Hub:
         return gid in ids
 
 
-def create_app(settings: Settings, kb: KnowledgeBase, store: Store, reader: FrameReader | None, key: str | None = None) -> FastAPI:
-    hub = Hub(settings, kb, store, reader)
+def create_app(
+    settings: Settings,
+    kb: KnowledgeBase,
+    store: Store,
+    reader: FrameReader | None,
+    key: str | None = None,
+    planner: Planner | None = None,
+    ears: Ears | None = None,
+) -> FastAPI:
+    hub = Hub(settings, kb, store, reader, planner, ears)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         hub.wake = asyncio.Event()
         hub.read_lock = asyncio.Lock()
+        hub.ask_lock = asyncio.Lock()
+        if hub.ears:
+            # Load and warm the speech model now: its first use takes a few seconds.
+            asyncio.get_running_loop().run_in_executor(None, _warm, hub.ears)
         hub.rules.finish()  # a completion left waiting by a crash is John's to confirm
         hub.worker_task = asyncio.create_task(hub.worker())
         watch = asyncio.create_task(hub.watch_capture())
@@ -287,6 +397,41 @@ def create_app(settings: Settings, kb: KnowledgeBase, store: Store, reader: Fram
             raise HTTPException(404)
         return FileResponse(path)
 
+    @app.post("/api/ask")
+    async def ask(request: Request) -> JSONResponse:
+        body = await request.json()
+        text = (body.get("text") if isinstance(body, dict) else "") or ""
+        text = text.strip()[:500]
+        if not text:
+            raise HTTPException(400, "Type a question.")
+        turn = hub.new_turn(text, "typed")
+        await hub.send({"type": "answer", "turn": turn})
+        asyncio.create_task(hub.answer(turn))
+        return JSONResponse({"id": turn["id"]})
+
+    @app.post("/api/ask/audio")
+    async def ask_audio(request: Request) -> JSONResponse:
+        if hub.ears is None:
+            raise HTTPException(503, "Speech is off; type the question instead.")
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_AUDIO_BYTES:
+                raise HTTPException(413, "That recording is too long.")
+            chunks.append(chunk)
+        try:
+            heard = await asyncio.to_thread(hub.ears.hear, b"".join(chunks))
+        except VoiceUnavailable as e:
+            raise HTTPException(503, str(e))
+        text = heard.text.strip()
+        if not text:
+            return JSONResponse({"heard": "", "ms": heard.ms})
+        turn = hub.new_turn(text, "voice")
+        turn["stt_ms"] = heard.ms
+        await hub.send({"type": "answer", "turn": turn})
+        asyncio.create_task(hub.answer(turn))
+        return JSONResponse({"id": turn["id"], "heard": text, "ms": heard.ms})
+
     @app.get("/api/health")
     async def health() -> JSONResponse:
         worker_alive = bool(hub.worker_task and not hub.worker_task.done())
@@ -310,7 +455,8 @@ def create_app(settings: Settings, kb: KnowledgeBase, store: Store, reader: Fram
         await websocket.accept()
         hub.clients.add(websocket)
         try:
-            await websocket.send_text(json.dumps(hub.snapshot()))
+            await websocket.send_text(json.dumps({"type": "state", "data": hub.snapshot()}))
+            await websocket.send_text(json.dumps({"type": "chat", "chat": hub.chat}))
             while True:
                 await websocket.receive_text()
         except WebSocketDisconnect:
@@ -325,8 +471,21 @@ def make(settings: Settings, with_reader: bool = True, host: str | None = None) 
     settings.ensure_dirs()
     kb = KnowledgeBase.load(settings.kb_dir)
     store = Store(settings.db_path)
-    reader = None
+    reader = planner = None
     if with_reader:
-        reader = FrameReader(settings.reader_model, settings.reader_height, SpendingCap(settings.session_cap_usd))
+        cap = SpendingCap(settings.session_cap_usd)  # one cap for reading and questions
+        reader = FrameReader(settings.reader_model, settings.reader_height, cap)
+        planner = Planner(kb, cap)
+    ears = Ears() if settings.voice else None
     key = None if (host or settings.host) in LOOPBACK else secrets.token_urlsafe(16)
-    return create_app(settings, kb, store, reader, key), key
+    return create_app(settings, kb, store, reader, key, planner, ears), key
+
+
+def _warm(ears: Ears) -> None:
+    import numpy as np
+
+    try:
+        model = ears.load()
+        list(model.transcribe(np.zeros(16000, dtype=np.float32), language="en", beam_size=1)[0])
+    except Exception as e:  # speech stays off; typing still works
+        log.warning("speech-to-text unavailable: %s", e)
