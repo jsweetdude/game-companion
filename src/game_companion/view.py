@@ -128,6 +128,19 @@ class View:
         circles = self._circles(prog, plan, tracker, why, suggested)
         if hideout:
             circles.insert(min(2, len(circles)), hideout)
+        customs = self.store.get("custom_goals") or []
+        if customs:
+            circles.insert(0, {
+                "id": "circle:custom",
+                "name": "Your goals",
+                "tone": "hero",
+                "ctx": "Goals you named yourself.",
+                "defaultMode": "active",
+                "groups": [{
+                    "id": "custom/all", "name": "Custom", "open": True,
+                    "items": [{"id": c["id"], "name": c["name"], "status": "active", "mins": 30, "why": "Your goal", "ctx": "You said: " + c.get("said", "")} for c in customs],
+                }],
+            })
 
         extras = self._nearby(prog, plan) + [self._roam(prog)]
         selectable = {it["id"] for c in circles for g in c["groups"] for it in g.get("items", []) if it["status"] == "active"}
@@ -145,6 +158,10 @@ class View:
                         tips[it["id"]] = self._tips(it["id"], prog, tracker, it)
         for e in extras:
             tips[e["id"]] = self._tips(e["id"], prog, tracker, e)
+        for gid, t in tips.items():
+            written = self.store.get(f"tips:{gid}")
+            if written:
+                t["rows"] = written  # Sonnet's tips for this goal, already checked
 
         snap = {
             "player": {

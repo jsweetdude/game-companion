@@ -234,6 +234,16 @@ def replay_report(store: Store, kb: KnowledgeBase, matcher: Matcher, folder: Pat
     goals = [{"ts": e["ts"], "goal_id": e.get("goal_id")} for e in evs if e["kind"] == "goal"]
     pts = oncourse.timeline(rows, goals, matcher.mission, readings[-1]["ts"] if readings else 0)
     states = Counter(p.state for p in pts)
+    # Nudges that would have fired: off course for 5 minutes, at most one per 10 minutes.
+    would_nudge, off_since, last = 0, None, -1e9
+    for p_ in pts:
+        if p_.state == "off":
+            off_since = off_since if off_since is not None else p_.ts
+            if p_.ts - off_since >= 300 and p_.ts - last >= 600:
+                would_nudge += 1
+                last = p_.ts
+        else:
+            off_since = None
     tracker_missions = [e for e in evs if e["kind"] == "tracker"]
     unmatched = [e["title"] for e in tracker_missions if not e.get("mission_id")]
     sonnet_calls = sum(kinds[k] for k in SONNET_EVENTS) + kinds["tracker"] + screens.get("other", 0)
@@ -252,6 +262,7 @@ def replay_report(store: Store, kb: KnowledgeBase, matcher: Matcher, folder: Pat
         "completed": [e["mission_id"] for e in evs if e["kind"] == "completed"],
         "pending": [e["mission_id"] for e in evs if e["kind"] == "completion_pending"],
         "on_course": dict(states),
+        "would_nudge": would_nudge,
         "sonnet_calls_estimate": sonnet_calls,
         "sonnet_calls_per_hour": round(sonnet_calls / span_h, 1) if span_h else None,
         "stopped": stopped,

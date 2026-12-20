@@ -16,7 +16,7 @@ const Talk = {
     if (m.type === "sentence") {
       const t = CHAT.find(x => x.id === m.id);
       if (t) { t.spoken = (t.spoken ? t.spoken + " " : "") + m.sentence; t.state = "answering"; }
-      if (this.speak && m.speak && m.id === this.speakId && !Mic.rec) this.say(m.sentence);
+      if (this.speak && m.speak && (m.id === this.speakId || m.unprompted) && !Mic.rec) this.say(m.sentence);
       this.emit();
       return;
     }
@@ -168,7 +168,7 @@ function ChatDrawer({ opened, onClose }) {
           ${chat.length === 0 ? html`<${Text} size="sm" c="dimmed">Ask what to do next, how to get somewhere, or about what's on screen. Hold Space to speak.</${Text}>` : null}
           ${chat.map(t => html`
             <div key=${t.id} style=${{ marginBottom: 14 }}>
-              ${t.q ? html`<${Text} size="sm" fw=${600} c="blue.3">${t.q}</${Text}>` : null}
+              ${t.q ? html`<${Text} size="sm" fw=${600} c="blue.3">${t.q}</${Text}>` : t.source === "companion" ? html`<${Text} size="xs" c="dimmed">Companion</${Text}>` : null}
               ${t.state === "thinking" && !t.spoken ? html`<${Text} size="sm" c="dimmed">Thinking…</${Text}>` : null}
               ${t.spoken ? html`<${Text} size="sm" mt=${4}>${t.spoken}</${Text}>` : null}
               ${t.detail ? html`<div style=${{ marginTop: 6 }}>${detailLines(t.detail).map((l, i) => html`<${Text} key=${i} size="sm" c="dimmed">${l}</${Text}>`)}</div>` : null}

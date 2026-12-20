@@ -41,7 +41,11 @@ uv run game-companion capture
 
 Open <http://127.0.0.1:8765> in Chrome.
 
-**Asking.** Hold Space (or hold "Hold to talk") and speak; release to send. The answer's first sentences are spoken in the Mac's own voice as they arrive, and any list or detail goes to the conversation drawer. Press `/` or the chat button to open the drawer and type a question instead; typed answers are shown, not spoken. Each question goes to Sonnet with the frame on screen now, what the companion knows of your state, the last few exchanges and only the knowledge-base records the spoiler gate allows. Speech-to-text runs on this Mac with the small Whisper model already in the Hugging Face cache; nothing is downloaded. Set `GC_VOICE=0` to turn speech off. `game-companion devices` lists the cameras macOS sees if the card's name differs from "USB3.0 Video".
+**Asking.** Hold Space (or hold "Hold to talk") and speak; release to send. The answer's first sentences are spoken in the Mac's own voice as they arrive, and any list or detail goes to the conversation drawer. Press `/` or the chat button to open the drawer and type a question instead; typed answers are shown, not spoken. Each question goes to Sonnet with the frame on screen now, what the companion knows of your state, the last few exchanges and only the knowledge-base records the spoiler gate allows. Speech-to-text runs on this Mac with the small Whisper model already in the Hugging Face cache; nothing is downloaded. Set `GC_VOICE=0` to turn speech off.
+
+**Saying what you're doing.** "I'm going to clear Katano Castle" or "let's do the farmer quest" makes that the goal: a real objective when one fits, otherwise a Custom goal under "Your goals". A new goal gets tips written for it from the spoiler-gated records. Finishing a mission (confirmed by card and tracker) gets a one-line hand-off to the next, and the first frame of a session gets a short recap; both are spoken only when the frame shows no fight, cutscene or dialogue. When the service stops it writes a plain record of the session to `GC_DATA_DIR/sessions`.
+
+**Nudges** (`GC_NUDGES=1`, off by default): after five minutes off course, at most once every ten, the companion suggests heading back, switching goals or naming a new one. They stay off until a recorded session shows the on-course check agrees with you; `replay` reports how many would have fired. `game-companion devices` lists the cameras macOS sees if the card's name differs from "USB3.0 Video".
 
 ## Measuring
 

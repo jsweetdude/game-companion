@@ -32,6 +32,8 @@ class Settings:
 
     # Speech in (local Whisper) for spoken questions.
     voice: bool = field(default_factory=lambda: os.environ.get("GC_VOICE", "1") != "0")
+    # Spoken nudges when off course; off until recorded play shows the check agrees with John.
+    nudges: bool = field(default_factory=lambda: os.environ.get("GC_NUDGES", "0") == "1")
 
     host: str = field(default_factory=lambda: os.environ.get("GC_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(os.environ.get("GC_PORT", "8765")))
