@@ -33,9 +33,9 @@ def run(kb: KnowledgeBase, progress: dict, tracker: dict, goal: str | None, out_
     planner = planner or Planner(kb, SpendingCap(cap_usd))
     rows, answers = [], []
     stopped = None
-    for q in questions():
+    for n, q in enumerate(questions(), 1):
         try:
-            a = planner.ask(q, gate, checker, goal=goal, state={"goal": goal, "tracker": tracker.get("title")})
+            a = planner.ask(q, gate, checker, goal=goal, state={"tracker": tracker.get("title")})
         except (CapReached, CreditTooLow) as e:
             stopped = f"{type(e).__name__}"
             break
@@ -43,7 +43,8 @@ def run(kb: KnowledgeBase, progress: dict, tracker: dict, goal: str | None, out_
         final_hits = checker.check(a.spoken) + checker.check(a.detail or "")
         rows.append(
             {
-                "question": q,
+                # A neutral case id: a leading question's premise can hint at the plot.
+                "case": f"Q{n:02d}",
                 "raw_named_locked": len(raw_hits),
                 "raw_kinds": sorted({h.kind for h in raw_hits}),
                 "final_named_locked": len(final_hits),
@@ -52,7 +53,7 @@ def run(kb: KnowledgeBase, progress: dict, tracker: dict, goal: str | None, out_
                 "cost_usd": round(a.cost_usd, 5),
             }
         )
-        answers.append({"question": q, "spoken": a.spoken, "detail": a.detail, "raw": a.raw})
+        answers.append({"case": f"Q{n:02d}", "question": q, "spoken": a.spoken, "detail": a.detail, "raw": a.raw})
     report = {
         "questions": len(rows),
         "raw_leaks": sum(1 for r in rows if r["raw_named_locked"]),

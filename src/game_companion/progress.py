@@ -15,6 +15,11 @@ from collections import defaultdict
 from .kb import KnowledgeBase, act_rank
 
 
+def confirmed_of(progress: dict) -> set[str]:
+    """Completions John or two signals confirmed. An empty list means none, never 'all of them'."""
+    return set(progress.get("confirmed") or []) if "confirmed" in progress else set()
+
+
 def _act(kb: KnowledgeBase, mid: str) -> int | None:
     m = kb.missions.get(mid)
     return act_rank(m["story_point"]["act"]) if m else None
@@ -27,7 +32,7 @@ def infer_completed(kb: KnowledgeBase, progress: dict) -> tuple[set[str], list[t
     only when it is the one recorded way to get that thing, and nothing is
     inferred from a later act than the latest mission John has confirmed.
     """
-    stated = set(progress.get("confirmed") or progress.get("completed", []))
+    stated = confirmed_of(progress) if "confirmed" in progress else set(progress.get("completed", []))
     done = set(stated)
     acts = [a for a in (_act(kb, m) for m in stated) if a is not None]
     act_cap = max(acts) if acts else 0
@@ -74,8 +79,8 @@ def mark_done(kb: KnowledgeBase, progress: dict, ids: list[str]) -> tuple[dict, 
     `confirmed` keeps the provenance: only these may open a later act.
     """
     p = dict(progress)
-    base = p.get("confirmed") or p.get("completed", [])
-    p["confirmed"] = sorted(set(base) | {i for i in ids if i in kb.missions})
+    base = confirmed_of(p)
+    p["confirmed"] = sorted(base | {i for i in ids if i in kb.missions})
     done, inferred = infer_completed(kb, p)
     p["completed"] = sorted(done)
     p["pending"] = [x for x in p.get("pending", []) if x not in done]

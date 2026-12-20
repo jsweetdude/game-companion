@@ -11,6 +11,7 @@ target identities, notes, choices and unlock links never do.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from datetime import datetime
 from urllib.parse import urlparse
@@ -18,7 +19,7 @@ from urllib.parse import urlparse
 from . import oncourse, ordering
 from .kb import KnowledgeBase
 from .match import Matcher, norm
-from .spoilers import Checker, Gate
+from .spoilers import Checker, Gate, scrub
 from .store import Store
 
 ART = {
@@ -96,7 +97,17 @@ class View:
 
     def checker(self, gate: Gate) -> Checker:
         """The answer check for this progress, rebuilt only when progress changes."""
-        key = "|".join(sorted(gate.completed)) + "#" + "|".join(sorted(gate.certain)) + "#" + "|".join(sorted(gate.started))
+        t = gate.tracker or {}
+        key = "#".join(
+            [
+                "|".join(sorted(gate.completed)),
+                "|".join(sorted(gate.certain)),
+                "|".join(sorted(gate.started)),
+                "|".join(sorted(gate.open)),
+                str(t.get("mission_id")),
+                str(t.get("step")),
+            ]
+        )
         if not self._checker or self._checker[0] != key:
             self._checker = (key, Checker(gate))
         return self._checker[1]
@@ -198,8 +209,9 @@ class View:
                 continue
             groups: dict[str, dict] = {}
             hidden = 0
-            locked_n = 0
-            for m in sorted(ms, key=lambda m: (m["id"] not in completed, score.get(m["id"], 999), m["name"])):
+            locked_n: dict[str, int] = {}
+            # Locked rows sort by a meaningless key, so their order says nothing about their titles.
+            for m in sorted(ms, key=lambda m: (m["id"] not in completed, score.get(m["id"], 999), m["name"] if m["id"] in visible_ids else hashlib.sha1(m["id"].encode()).hexdigest())):
                 _, gid, gname = self._circle_of(m)
                 g = groups.setdefault(gid, {"id": gid, "name": gname, "items": [], "done": 0, "total": 0, "open": True})
                 g["total"] += 1
@@ -209,9 +221,9 @@ class View:
                 elif m["id"] in plan.open or m["id"] in started:
                     g["items"].append(self._item(m, prog, tracker, why, suggested))
                 else:
-                    # An id made from the title would name it: locked rows get a plain counter.
-                    locked_n += 1
-                    g["items"].append({"id": f"locked:{len(circles)}:{locked_n}", "name": "Locked objective", "status": "locked", "ctx": "Opens later."})
+                    # An id made from the title would name it: locked rows get a plain counter per group.
+                    locked_n[gid] = locked_n.get(gid, 0) + 1
+                    g["items"].append({"id": f"locked:{len(circles)}:{len(groups)}:{locked_n[gid]}", "name": "Locked objective", "status": "locked", "ctx": "Opens later."})
             shown = []
             for g in groups.values():
                 if any(it["status"] != "locked" for it in g["items"]):
@@ -358,7 +370,8 @@ class View:
             out.append((gap if gap is not None else 1, p))
         out.sort(key=lambda x: (x[0], x[1]["name"]))
         extras = []
-        for _, p in out[:2]:
+        for _, raw in out[:2]:
+            p = self.gate.place(raw["id"]) if self.gate else raw
             lvl = p.get("recommended_level")
             reward = (p.get("legendary_reward") or {}).get("name")
             daisho = p.get("daisho_count")
@@ -525,21 +538,3 @@ class View:
             warning = "Capture stopped. Check the capture window in Terminal."
         return {"warning": warning, "cost": round(self.store.session_cost(), 4)}
 
-
-HIDDEN = "Hidden until you get there"
-# Internal keys: ids of things already visible, art paths, states. Never shown as text.
-KEEP_KEYS = {"id", "goal", "rank", "nearby", "src", "art", "regionId", "state", "status", "tone", "defaultMode", "goalPoint"}
-
-
-def scrub(obj, checker: Checker):
-    """Last gate before the page: any text naming something John hasn't reached is replaced,
-    and a link that names one is dropped."""
-    if isinstance(obj, dict):
-        if "url" in obj and isinstance(obj["url"], str) and checker.check(obj["url"]):
-            return None
-        return {k: (v if k in KEEP_KEYS else scrub(v, checker)) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [x for x in (scrub(v, checker) for v in obj) if x is not None]
-    if isinstance(obj, str) and checker.check(obj):
-        return HIDDEN
-    return obj

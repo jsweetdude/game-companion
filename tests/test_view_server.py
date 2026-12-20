@@ -9,8 +9,16 @@ from game_companion.server import create_app
 from game_companion.view import View
 
 
-def seed(store, completed=("mission.start",), **kw):
-    store.put_progress({"completed": list(completed), "level": 5, "region": "region.alpha", **kw})
+def seed(store, completed=("mission.start",), kb=None, **kw):
+    from game_companion.kb import KnowledgeBase  # noqa: F401
+    from game_companion.progress import mark_done
+
+    base = {"level": 5, "region": "region.alpha", **kw}
+    if kb is not None:
+        base, _ = mark_done(kb, base, list(completed))
+    else:
+        base.update({"confirmed": list(completed), "completed": list(completed)})
+    store.put_progress(base)
 
 
 def test_snapshot_never_carries_spoiler_fields(kb, store):

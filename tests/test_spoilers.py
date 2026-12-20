@@ -12,7 +12,7 @@ def gate_at(kb, completed, **kw):
 
 def test_locked_mission_shows_nothing_but_its_id(kb):
     g = gate_at(kb, ["mission.start"])
-    assert g.mission("mission.hunt-2") == {"id": "mission.hunt-2", "status": "locked"}
+    assert g.mission("mission.hunt-2") == {"status": "locked"}
 
 
 def test_open_mission_hides_outcome_notes_choices_and_later_steps(kb):
@@ -104,3 +104,36 @@ def test_everyday_word_titles_match_only_as_titles(kb):
     c._title_re = re.compile(r"(?<![A-Za-z0-9])(The Mission)(?![A-Za-z0-9])")
     assert c.clean("I can't say what the mission after this is.")
     assert not c.clean("Next comes The Mission, in the north.")
+
+
+def test_empty_confirmed_list_opens_nothing(kb):
+    g = Gate(kb, {"confirmed": [], "completed": ["mission.start", "mission.hunt-1", "mission.hunt-2"]})
+    assert "identity" not in (g.target("target.masked") or {})
+    assert [b["beat_id"] for b in g.story_blocks()] == []
+
+
+def test_header_key_order_does_not_merge_blocks():
+    text = '{"beat_id": "a", "reveal_after": ["m1"]}\nOne.\n{"reveal_after": ["m2"], "beat_id": "b"}\nTwo.\n{"oops": 1, "beat_id": }\nThree.\n'
+    blocks = parse_story(text)
+    assert blocks[0] == ("a", ["m1"], "One.")
+    assert blocks[1] == ("b", ["m2"], "Two.")
+    assert blocks[2][1] == ["?unopenable"]
+
+
+def test_partial_tracker_step_releases_nothing_new(kb):
+    prog, _ = mark_done(kb, {"level": 5}, ["mission.start"])
+    g = Gate(kb, prog, {"mission_id": "mission.hunt-1", "step": "step"})
+    assert [s["n"] for s in g.mission("mission.hunt-1")["steps"]] == [1]
+
+
+def test_named_rewards_wait_for_completion(kb):
+    kb.missions["mission.hunt-1"]["rewards"] = [{"kind": "xp", "name": "XP", "amount": 100}, {"kind": "ally", "name": "Secret Friend", "amount": 1}]
+    g = gate_at(kb, ["mission.start"])
+    assert [r["kind"] for r in g.mission("mission.hunt-1")["rewards"]] == ["xp"]
+
+
+def test_ordinary_words_pass_but_titles_and_surnames_do_not(kb):
+    c = Checker(gate_at(kb, ["mission.start"]))
+    assert c.clean("Use the open door on the left.")
+    assert not c.clean("After that comes Open Door.")
+    assert not c.clean("Kurogane is waiting.")

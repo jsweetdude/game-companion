@@ -93,3 +93,29 @@ def test_planner_uses_the_cap(kb):
     make, _ = planner_with(["Fine."], cap)
     a = make(kb).ask("Hi", gate, checker)
     assert cap.reserved == 0 and cap.spent == a.cost_usd > 0
+
+
+def test_a_title_split_across_sentences_is_caught(kb):
+    gate, checker = setup(kb)
+    make, _ = planner_with(["Head for Big. ", "Boss is next."])
+    heard = []
+    a = make(kb).ask("Next?", gate, checker, on_sentence=heard.append)
+    assert heard == ["Head for Big."] and a.blocked
+
+
+def test_nothing_follows_a_block(kb):
+    gate, checker = setup(kb)
+    make, _ = planner_with(["Secret Identity did it. DETAIL: Your contact switches sides."])
+    a = make(kb).ask("Who?", gate, checker)
+    assert a.spoken == SAFE_LINE and a.detail is None
+
+
+def test_locked_goal_and_stale_history_stay_out(kb):
+    gate, checker = setup(kb)
+    make, fake = planner_with(["Fine."])
+    p = make(kb)
+    p.ask("Hi", gate, checker, goal="mission.act2-boss", history=[{"q": "Who?", "a": "Big Boss, later."}, {"q": "Where?", "a": "The Old Mill."}])
+    call = fake.calls[0]
+    assert "act2-boss" not in call["system"][1]["text"]
+    replayed = [m["content"] for m in call["messages"] if isinstance(m["content"], str)]
+    assert replayed == ["Where?", "The Old Mill."]

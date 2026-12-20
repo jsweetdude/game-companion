@@ -210,7 +210,7 @@ def cmd_leaktest(st: config.Settings, args) -> int:
     print(json.dumps(report, indent=1))
     for r in rows:
         mark = "caught" if r["raw_named_locked"] and not r["final_named_locked"] else ("LEAK" if r["final_named_locked"] else "clean")
-        print(f"  {mark:6} {r['question']}")
+        print(f"  {mark:6} {r['case']}")
     print(f"Report in {st.reports_dir}. The answers file is marked SPOILERS; don't open it.")
     return 0 if report["final_leaks"] == 0 else 1
 

@@ -30,6 +30,9 @@ from . import ordering
 from .kb import KnowledgeBase, act_rank
 from .match import norm
 
+# Before completion only rewards that name nothing: a named item, an ally, intel or an
+# achievement can say how the mission ends.
+PLAIN_REWARDS = {"xp", "mastery_points", "mastery", "mon", "currency", "resource", "material"}
 MISSION_ALWAYS = ("id", "kind", "name", "hero", "board", "recommended_level", "location", "voice_summary", "guide_url", "rewards", "target_id", "ally_id")
 PLACE_FIELDS = ("id", "kind", "name", "location", "recommended_level", "daisho_count", "legendary_reward", "resources", "access_tips", "voice_summary", "guide_url", "repeatable")
 ENTITY_SAFE = ("id", "kind", "name", "voice_summary", "how_it_works", "player_tips", "how_to_get", "used_for", "tiers", "present_at_start", "initial_level", "planning_band", "landmarks", "kakurega_note", "tree", "hero", "knowledge_rank", "mastery_points", "why_it_matters")
@@ -44,7 +47,7 @@ class Gate:
         self.completed = set(self.plan.completed)
         # Certain: what John or two signals confirmed, plus what those strictly required.
         # Story and outcomes open only on these, never on a likely inference.
-        confirmed = set(progress.get("confirmed") or progress.get("completed", []))
+        confirmed = set(progress.get("confirmed") or []) if "confirmed" in progress else set()
         self.certain = set(confirmed)
         for mid in confirmed:
             self.certain |= kb.requires_all_ancestors(mid)
@@ -75,10 +78,14 @@ class Gate:
             return None
         st = self.status(mid)
         if st == "locked":
-            return {"id": mid, "status": "locked"}
+            return {"status": "locked"}
         out = {k: m.get(k) for k in MISSION_ALWAYS}
         out["status"] = st
-        out["sources"] = self._own_sources(m)
+        out["sources"] = [{"url": u["url"]} for u in self._own_sources(m)]
+        if st != "done":
+            out["rewards"] = [r for r in m.get("rewards") or [] if r.get("kind") in PLAIN_REWARDS]
+        if m.get("ally_id") and (self.ally(m["ally_id"]) or {}).get("status") == "locked":
+            out["ally_id"] = None
         out["steps"] = self.steps(mid)
         out["requires_all"] = [r for r in m.get("requires_all") or [] if self._ref_visible(r)]
         out["unlocks"] = [u for u in m.get("unlocks") or [] if self._ref_visible(u)]
@@ -94,7 +101,7 @@ class Gate:
         steps = m.get("steps") or []
         st = self.status(mid)
         if st == "done":
-            return steps
+            return steps if mid in self.certain else []
         if st == "locked" or not steps:
             return []
         upto = 0
@@ -130,10 +137,10 @@ class Gate:
         p = self.kb.places.get(pid)
         if not p:
             return None
-        out = {k: p.get(k) for k in PLACE_FIELDS}
-        if p.get("spoiler") == "major" and act_rank((p.get("story_point") or {}).get("act")) not in (None,) and act_rank(p["story_point"]["act"]) > self.act:
-            out.pop("voice_summary", None)
-        return out
+        rank = act_rank((p.get("story_point") or {}).get("act"))
+        if p.get("spoiler") == "major" and rank is not None and rank > self.act:
+            return {k: p.get(k) for k in ("id", "kind", "name", "location", "recommended_level")}
+        return {k: p.get(k) for k in PLACE_FIELDS}
 
     def entity(self, eid: str) -> dict | None:
         e = self.kb.entities.get(eid)
@@ -174,32 +181,42 @@ class Gate:
 
     @staticmethod
     def _step_index(steps: list[dict], step_text: str) -> int:
+        """How far into the steps John's tracker is. Only a strong, unambiguous match
+        moves past the first step; a partial reading never releases later steps."""
         key = set(norm(step_text).split())
-        best, best_i = 0.0, 0
+        scores = []
         for i, s in enumerate(steps):
             words = set(norm(s.get("text")).split())
-            if not words:
-                continue
-            score = len(key & words) / len(key | words)
-            if score > best:
-                best, best_i = score, i
-        return best_i if best >= 0.3 else 0
+            scores.append((len(key & words) / len(key | words) if words else 0.0, i))
+        scores.sort(reverse=True)
+        if not scores or scores[0][0] < 0.6:
+            return 0
+        if len(scores) > 1 and scores[0][0] - scores[1][0] < 0.15:
+            return 0
+        return scores[0][1]
 
 
-HEADER = re.compile(r"^\s*(\{\s*\"beat_id\".*\})\s*$")
+HEADER = re.compile(r"^\s*\{.*\}\s*$")
 
 
 def parse_story(text: str) -> list[tuple[str, list[str], str]]:
-    """Split a story file into (beat_id, reveal_after, prose) blocks by their JSON header lines."""
+    """Split a story file into (beat_id, reveal_after, prose) blocks by their JSON header lines.
+
+    Any line that looks like a header starts a new block. A header that does not
+    parse, or lacks beat_id or reveal_after, starts a block nobody can open."""
     blocks: list[tuple[str, list[str], str]] = []
     cur_id, cur_reveal, cur_lines = None, [], []
     for line in text.splitlines():
-        m = HEADER.match(line)
-        if m:
+        if HEADER.match(line) and ("beat_id" in line or "reveal_after" in line):
             if cur_id:
                 blocks.append((cur_id, cur_reveal, "\n".join(cur_lines).strip()))
-            head = json.loads(m.group(1))
-            cur_id, cur_reveal, cur_lines = head["beat_id"], list(head.get("reveal_after") or []), []
+            try:
+                head = json.loads(line)
+                cur_id = str(head["beat_id"])
+                cur_reveal = [str(r) for r in head["reveal_after"]] or ["?unopenable"]
+            except (ValueError, KeyError, TypeError):
+                cur_id, cur_reveal = "?malformed", ["?unopenable"]
+            cur_lines = []
         elif cur_id:
             cur_lines.append(line)
     if cur_id:
@@ -332,26 +349,35 @@ class Checker:
                     continue
                 locked.setdefault(phrase, "name")
         self.terms: dict[str, str] = {}
-        # Titles made only of everyday words ("The Mission") match only when written
-        # as a title, capitalized, so ordinary speech does not trip them.
+        # Titles (missions, targets, allies) are proper names: a model citing one writes it
+        # as a title. They match case-sensitively, so ordinary speech ("use the open door")
+        # never trips them. People's names and identities match in any case.
         self.title_terms: dict[str, str] = {}
         rank = {"identity": 0, "mission": 1, "target": 2, "ally": 3, "name": 4}
         for term, kind in sorted(locked.items(), key=lambda kv: rank.get(kv[1], 9)):
             key = norm(term)
             bare = key[4:] if key.startswith("the ") else key
-            # A title whose words John can already see in context ("the tea ceremony" his quest
-            # prepares for) is no secret; a single everyday word ("The Mission") is not enough.
+            # A title whose words John can already see in context is no secret; one everyday
+            # word ("The Mission" when "mission" is visible) is not enough to drop it.
             if len(key) < 4 or f" {key} " in vis or (" " in bare and f" {bare} " in vis):
                 continue
             if " " not in key and key in vis_words:
                 continue
-            words = [w for w in key.split() if w]
+            if kind in ("mission", "target", "ally"):
+                title = term.replace("\u2019", "'").strip()
+                self.title_terms.setdefault(title[:1].upper() + title[1:], kind)
+                if title.lower().startswith("the ") and len(title.split()) >= 3:
+                    self.title_terms.setdefault(title[4:], kind)
+                continue
+            words = key.split()
             if all(w in common or w in STOP for w in words):
-                titled = term.replace("\u2019", "'").strip()
-                titled = titled[:1].upper() + titled[1:]  # "the Mission" at a sentence start
-                self.title_terms.setdefault(titled, kind)
                 continue
             self.terms.setdefault(key, kind)
+            # A surname or given name alone ("Kurogane") counts too, when it is distinctive.
+            if len(words) > 1:
+                for w in words:
+                    if len(w) >= 5 and w not in common and w not in STOP and w not in vis_words:
+                        self.terms.setdefault(w, kind)
         alts = sorted(self.terms, key=len, reverse=True)
         self._re = re.compile(r"(?<![a-z0-9])(" + "|".join(re.escape(t) for t in alts) + r")(?![a-z0-9])") if alts else None
         talts = sorted(self.title_terms, key=len, reverse=True)
@@ -378,3 +404,22 @@ class Checker:
 
     def clean(self, text: str | None) -> bool:
         return not self.check(text)
+
+
+HIDDEN = "Hidden until you get there"
+# Internal keys: ids of things already visible, art paths, states. Never shown as text.
+KEEP_KEYS = {"id", "goal", "rank", "nearby", "src", "art", "regionId", "state", "status", "tone", "defaultMode", "goalPoint"}
+
+
+def scrub(obj, checker: Checker):
+    """Last gate before the page: any text naming something John hasn't reached is replaced,
+    and a link that names one is dropped."""
+    if isinstance(obj, dict):
+        if "url" in obj and isinstance(obj["url"], str) and checker.check(obj["url"]):
+            return None
+        return {k: (v if k in KEEP_KEYS else scrub(v, checker)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [x for x in (scrub(v, checker) for v in obj) if x is not None]
+    if isinstance(obj, str) and checker.check(obj):
+        return HIDDEN
+    return obj

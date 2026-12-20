@@ -21,7 +21,7 @@ import anthropic
 
 from .costs import MAX_CALL_USD, SpendingCap, cost_of, require_price
 from .kb import KnowledgeBase
-from .spoilers import Checker, Gate
+from .spoilers import Checker, Gate, scrub
 
 MODEL = "claude-sonnet-5-5"
 SAFE_LINE = "That's past where you are in the story, so I'll keep it for when you get there."
@@ -69,11 +69,11 @@ class Planner:
 
     # Context ---------------------------------------------------------------------
 
-    def knowledge(self, gate: Gate, goal: str | None) -> dict:
+    def knowledge(self, gate: Gate, goal: str | None, checker: Checker | None = None) -> dict:
         """The gated records the model may use: the goal, what is open, the story so far."""
         open_ids = [r.id for r in gate.plan.ranked][:12]
         k: dict = {"open_objectives_ranked": [gate.mission(m) for m in open_ids]}
-        if goal and goal in self.kb.missions:
+        if goal and goal in self.kb.missions and gate.visible(goal):
             k["goal"] = gate.mission(goal)
         elif goal and goal in self.kb.places:
             k["goal"] = gate.place(goal)
@@ -84,17 +84,21 @@ class Planner:
                 gate.place(p) for p, rec in self.kb.places.items()
                 if (rec.get("location") or {}).get("region_id") == region and rec.get("kind") in ("castle", "fort")
             ]
-        k["completed_missions"] = [self.kb.missions[m]["name"] for m in sorted(gate.completed) if m in self.kb.missions]
+        k["completed_missions"] = [self.kb.missions[m]["name"] for m in sorted(gate.certain) if m in self.kb.missions]
         k["story_so_far"] = [b["text"] for b in gate.story_blocks()]
-        return k
+        return scrub(k, checker) if checker else k
 
-    def state(self, gate: Gate, extra: dict) -> dict:
-        return {
+    STATE_KEYS = ("goal", "tracker", "tracker_step", "compass_m", "last_place", "screen", "recent")
+
+    def state(self, gate: Gate, extra: dict, checker: Checker | None = None) -> dict:
+        """What is going on now, from an allowlist of fields, each read against the check."""
+        out = {
             "level": gate.progress.get("level"),
             "hero": gate.progress.get("hero"),
             "region": self.kb.region_name(gate.progress.get("region")),
-            **extra,
         }
+        out.update({k: v for k, v in (extra or {}).items() if k in self.STATE_KEYS})
+        return scrub(out, checker) if checker else out
 
     # Call -------------------------------------------------------------------------
 
@@ -110,19 +114,21 @@ class Planner:
         on_sentence: Callable[[str], None] | None = None,
         effort: str = "low",
     ) -> Answer:
-        knowledge = json.dumps(self.knowledge(gate, goal), ensure_ascii=False, sort_keys=True)
+        knowledge = json.dumps(self.knowledge(gate, goal, checker), ensure_ascii=False, sort_keys=True)
         system = [
             {"type": "text", "text": INSTRUCTIONS},
             {"type": "text", "text": "KNOWLEDGE:\n" + knowledge, "cache_control": {"type": "ephemeral"}},
         ]
         messages: list[dict] = []
         for h in history:
-            messages.append({"role": "user", "content": h["q"]})
-            messages.append({"role": "assistant", "content": h["a"]})
+            # Earlier answers are replayed only if they still pass today's check.
+            if checker.clean(h.get("q")) and checker.clean(h.get("a")):
+                messages.append({"role": "user", "content": h["q"]})
+                messages.append({"role": "assistant", "content": h["a"]})
         content: list[dict] = []
         if frame_jpeg:
             content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(frame_jpeg).decode()}})
-        content.append({"type": "text", "text": "STATE:\n" + json.dumps(self.state(gate, state or {}), ensure_ascii=False, sort_keys=True) + "\n\nQUESTION:\n" + question})
+        content.append({"type": "text", "text": "STATE:\n" + json.dumps(self.state(gate, state or {}, checker), ensure_ascii=False, sort_keys=True) + "\n\nQUESTION:\n" + question})
         messages.append({"role": "user", "content": content})
 
         t0 = time.monotonic()
@@ -135,11 +141,15 @@ class Planner:
         detail_parts: list[str] = []
         raw_parts: list[str] = []
 
+        tail = ""
+
         def say(sentence: str) -> None:
-            nonlocal first_ms, stopped
+            nonlocal first_ms, stopped, tail
             if stopped or not sentence:
                 return
-            found = checker.check(sentence)
+            # Check across the boundary too: "Big. Boss is next." must not pass in two halves.
+            found = checker.check(sentence) or checker.check(tail + " " + sentence)
+            tail = re.sub(r"[.!?\u2026]+$", "", " ".join(sentence.split()[-5:]))
             if found:
                 hits.extend(found)
                 stopped = True
@@ -183,8 +193,10 @@ class Planner:
         if self.cap:
             self.cap.settle(held, cost)
         detail = "".join(detail_parts).strip() or None
+        if detail and stopped:
+            detail = None  # nothing more goes out once an answer is stopped
         if detail:
-            found = checker.check(detail)
+            found = checker.check(detail) or checker.check(" ".join(spoken[-1:]) + " " + detail)
             if found:
                 hits.extend(found)
                 detail = None

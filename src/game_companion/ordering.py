@@ -94,7 +94,9 @@ def is_open(kb: KnowledgeBase, mid: str, progress: dict, act: int) -> bool:
     if rank is not None and rank > act:
         # A later act opens only through its own requirements, and only on
         # completions John or two matching signals confirmed, never on inference.
-        confirmed = set(progress.get("confirmed") or progress.get("completed", []))
+        # An old save with no confirmed list counts its completions as confirmed for opening
+        # missions; story, outcomes and identities stay strict (see spoilers.Gate).
+        confirmed = set(progress["confirmed"]) if "confirmed" in progress else set(progress.get("completed", []))
         mission_reqs = [r for r in req_all if r in kb.missions]
         if not mission_reqs or not all(r in confirmed for r in mission_reqs):
             return False

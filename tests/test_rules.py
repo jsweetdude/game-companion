@@ -12,7 +12,10 @@ def R(screen="gameplay", **kw):
 
 
 def setup(kb, store, completed=("mission.start",), level=5):
-    store.put_progress({"completed": list(completed), "level": level, "region": "region.alpha"})
+    from game_companion.progress import mark_done
+
+    prog, _ = mark_done(kb, {"level": level, "region": "region.alpha"}, list(completed))
+    store.put_progress(prog)
     return Rules(kb, store)
 
 
