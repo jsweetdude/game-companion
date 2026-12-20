@@ -27,7 +27,7 @@ def infer_completed(kb: KnowledgeBase, progress: dict) -> tuple[set[str], list[t
     only when it is the one recorded way to get that thing, and nothing is
     inferred from a later act than the latest mission John has confirmed.
     """
-    stated = set(progress.get("completed", []))
+    stated = set(progress.get("confirmed") or progress.get("completed", []))
     done = set(stated)
     acts = [a for a in (_act(kb, m) for m in stated) if a is not None]
     act_cap = max(acts) if acts else 0
@@ -69,8 +69,13 @@ def infer_completed(kb: KnowledgeBase, progress: dict) -> tuple[set[str], list[t
 
 
 def mark_done(kb: KnowledgeBase, progress: dict, ids: list[str]) -> tuple[dict, list[tuple[str, str]]]:
+    """Record confirmed completions, then recompute what they imply.
+
+    `confirmed` keeps the provenance: only these may open a later act.
+    """
     p = dict(progress)
-    p["completed"] = sorted(set(p.get("completed", [])) | {i for i in ids if i in kb.missions})
+    base = p.get("confirmed") or p.get("completed", [])
+    p["confirmed"] = sorted(set(base) | {i for i in ids if i in kb.missions})
     done, inferred = infer_completed(kb, p)
     p["completed"] = sorted(done)
     p["pending"] = [x for x in p.get("pending", []) if x not in done]

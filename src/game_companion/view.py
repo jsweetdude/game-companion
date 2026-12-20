@@ -138,10 +138,11 @@ class View:
             "nearby": [e["id"] for e in extras if e["id"] != "roam"],
             "tips": tips,
             "route": self._route(goal, now),
-            "map": self._map(goal, tracker, now),
+            "map": self._map(goal, tracker, now, selectable | plan.completed),
             "goal": goal,
             "plan": self.store.get("plan_minutes"),
-            "pending": [{"id": m, "name": self.kb.missions[m]["name"]} for m in prog.get("pending", []) if m in self.kb.missions],
+            # Titles of unconfirmed completions stay off the page; `progress show` lists them.
+            "pendingCount": len(prog.get("pending", [])),
             "status": self._status(now, status or {}),
         }
 
@@ -157,8 +158,7 @@ class View:
             board = "Story" if m["kind"] == "main" else "Other quests"
         if m.get("target_id"):
             t = self.kb.entities.get(m["target_id"]) or {}
-            label = t.get("masked_label") or t.get("name") or m["target_id"]
-            return board, m["target_id"], label
+            return board, m["target_id"], t.get("masked_label") or "A target"
         if m.get("ally_id") and m["kind"] == "ally":
             a = self.kb.entities.get(m["ally_id"]) or {}
             return board, m["ally_id"], a.get("name") or "Ally"
@@ -186,6 +186,7 @@ class View:
                 continue
             groups: dict[str, dict] = {}
             hidden = 0
+            locked_n = 0
             for m in sorted(ms, key=lambda m: (m["id"] not in completed, score.get(m["id"], 999), m["name"])):
                 _, gid, gname = self._circle_of(m)
                 g = groups.setdefault(gid, {"id": gid, "name": gname, "items": [], "done": 0, "total": 0, "open": True})
@@ -196,13 +197,17 @@ class View:
                 elif m["id"] in plan.open or m["id"] in started:
                     g["items"].append(self._item(m, prog, tracker, why, suggested))
                 else:
-                    g["items"].append({"id": m["id"], "name": "Locked objective", "status": "locked", "ctx": "Opens later."})
+                    # An id made from the title would name it: locked rows get a plain counter.
+                    locked_n += 1
+                    g["items"].append({"id": f"locked:{len(circles)}:{locked_n}", "name": "Locked objective", "status": "locked", "ctx": "Opens later."})
             shown = []
             for g in groups.values():
                 if any(it["status"] != "locked" for it in g["items"]):
                     # Target and ally records describe people; they wait for the B2 filter.
                     g["ctx"] = None
                     shown.append(g)
+                elif g["id"].startswith(("target.", "ally.")) or "/" in g["id"]:
+                    g["id"] = f"hidden:{len(circles)}:{len(shown)}"
                 else:
                     hidden += len(g["items"])
             if hidden:
@@ -410,10 +415,11 @@ class View:
                 rows.append({"k": "Daisho", "t": str(rec["daisho_count"])})
             for tip in (rec.get("access_tips") or [])[:4]:
                 rows.append({"k": "Way in", "t": tip})
+            how = {"loot": "Loot it on the grounds", "smuggle": "Smuggle it out with scouts", "purchase": "Buy it", "contract": "From a contract"}
             for r in rec.get("resources") or []:
                 if r.get("resource_id"):
                     name = r["resource_id"].split(".", 1)[1].capitalize()
-                    rows.append({"k": name, "t": r.get("note") or r.get("method") or ""})
+                    rows.append({"k": name, "t": how.get(r.get("method"), "Found here")})
         # Links only to pages about this thing itself: a walkthrough URL can name later content.
         slug = "-".join(norm(rec.get("name")).replace("'", "").split())
         urls = []
@@ -457,7 +463,7 @@ class View:
         off = sum(s["min"] for s in segs if s["state"] == "off")
         return {"total": fmt_min((now - start) / 60), "offCourse": round(off), "segments": segs}
 
-    def _map(self, goal: str, tracker: dict, now: float) -> dict:
+    def _map(self, goal: str, tracker: dict, now: float, visible: set[str] | None = None) -> dict:
         last = self.store.get("map_frame")
         dist = {}
         if goal and tracker.get("mission_id") == goal and tracker.get("distance_m") is not None:
@@ -480,7 +486,7 @@ class View:
             "you": SAMPLE_MAP["you"],
             "seen": "Map from Dec 20",
             "points": SAMPLE_MAP["points"],
-            "goalPoint": SAMPLE_MAP["goal_points"],
+            "goalPoint": {k: v for k, v in SAMPLE_MAP["goal_points"].items() if k.startswith("place.") or k in (visible or set())},
             "goalDist": dist,
         }
 

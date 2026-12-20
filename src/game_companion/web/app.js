@@ -111,15 +111,24 @@ function AppA() {
   const { ready, version } = useLive();
   const [sel, setSel] = useState(null);
   const [box, setBoxLocal] = useState(null);
-  useEffect(() => { if (ready) { setSel(SERVER_GOAL); setBoxLocal(SERVER_PLAN); } }, [ready, SERVER_GOAL, SERVER_PLAN]);
+  const saving = useRef(0);
+  // The server's goal and plan win, except while a change John just made is being saved.
+  useEffect(() => { if (ready && saving.current === 0) { setSel(SERVER_GOAL); setBoxLocal(SERVER_PLAN); } }, [ready, version]);
+  const save = (url, body) => {
+    saving.current += 1;
+    return postJSON(url, body)
+      .then(r => { if (!r.ok) throw new Error(String(r.status)); })
+      .catch(() => { setSel(SERVER_GOAL); setBoxLocal(SERVER_PLAN); })
+      .finally(() => { saving.current -= 1; });
+  };
   if (!ready || !sel || !findGoal(sel)) {
     return html`<${MantineProvider} theme=${THEME_A} forceColorScheme="dark"><div className="shell"><${Text} c="dimmed">Connecting to the companion…</${Text}></div></${MantineProvider}>`;
   }
   const goal = findGoal(sel);
   const ids = nextIds(sel).filter(id => findGoal(id));
   const plan = makePlan(ids, box);
-  const onSelect = id => { if (selectable(id)) { setSel(id); postJSON("/api/goal", { id }); } };
-  const setBox = m => { setBoxLocal(m); postJSON("/api/plan", { minutes: m }); };
+  const onSelect = id => { if (selectable(id)) { setSel(id); save("/api/goal", { id }); } };
+  const setBox = m => { setBoxLocal(m); save("/api/plan", { minutes: m }); };
   const p = { th: TH_A, sel, box, plan, onSelect, version };
   return html`
     <${MantineProvider} theme=${THEME_A} forceColorScheme="dark">

@@ -102,3 +102,57 @@ def test_server_end_to_end(kb, store, tmp_path):
         with c.websocket_connect("/ws") as ws:
             assert json.loads(ws.receive_text())["goal"] == "mission.side-a"
     assert store.session_cost() > 0
+
+
+def test_locked_rows_have_opaque_ids(kb, store):
+    seed(store)
+    snap = View(kb, store).snapshot()
+    text = json.dumps(snap)
+    assert "act2-boss" not in text and "act2-door" not in text and "dojo-late" not in text
+
+
+def test_replay_respects_pause_and_missing_reader(kb, store, tmp_path):
+    seed(store)
+    settings = Settings(vault_dir=tmp_path / "vault", data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    with TestClient(create_app(settings, kb, store, None)) as c:
+        r = c.post("/api/frame", content=_jpeg(), headers={"X-Source": "replay"})
+        assert r.status_code == 503
+    app = create_app(settings, kb, store, FakeReader([R()]))
+    with TestClient(app) as c:
+        app.state.hub.paused = True
+        r = c.post("/api/frame", content=_jpeg(), headers={"X-Source": "replay"})
+        assert r.status_code == 503
+
+
+def test_open_to_the_phone_needs_the_key(kb, store, tmp_path):
+    seed(store)
+    settings = Settings(vault_dir=tmp_path / "vault", data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    with TestClient(create_app(settings, kb, store, None, key="k123")) as c:
+        assert c.get("/api/state").status_code == 401
+        assert c.get("/?key=wrong").status_code == 401
+        assert c.get("/?key=k123").status_code == 200
+        assert c.get("/api/state").status_code == 200  # the cookie from the first visit
+    with TestClient(create_app(settings, kb, store, None, key="k123")) as c:
+        assert c.post("/api/frame", content=_jpeg(), headers={"X-Key": "k123"}).status_code == 200
+
+
+def test_restart_sends_a_waiting_completion_to_john(kb, store, tmp_path):
+    seed(store)
+    store.put("candidate", {"mission_id": "mission.hunt-1", "ts": 1, "seen_tracker": True, "absent0": 0})
+    settings = Settings(vault_dir=tmp_path / "vault", data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    with TestClient(create_app(settings, kb, store, None)):
+        pass
+    prog = store.progress()
+    assert "mission.hunt-1" in prog["pending"] and "mission.hunt-1" not in prog["completed"]
+
+
+def test_oversized_frame_is_refused(kb, store, tmp_path):
+    seed(store)
+    settings = Settings(vault_dir=tmp_path / "vault", data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    with TestClient(create_app(settings, kb, store, None)) as c:
+        r = c.post("/api/frame", content=b"x" * 10, headers={"Content-Length": "999999999"})
+        assert r.status_code == 413

@@ -77,24 +77,27 @@ def current_act(kb: KnowledgeBase, completed: set[str]) -> int:
     return max(ranks) if ranks else 0
 
 
-def _checkable(kb: KnowledgeBase, rid: str) -> bool:
-    """Requirements the program can know about: missions, buildings, allies, targets."""
-    return rid in kb.missions or rid.startswith(("building.", "ally.", "target."))
-
-
 def is_open(kb: KnowledgeBase, mid: str, progress: dict, act: int) -> bool:
+    """Open when every requirement is done. A requirement the program cannot
+    observe, or one with no record, counts as not done: hiding an objective
+    is safer than opening a spoiler."""
     m = kb.missions.get(mid)
     if not m or is_done(kb, progress, mid) or m.get("kind") == "system":
         return False
-    req_all = [r for r in (m.get("requires_all") or []) if _checkable(kb, r)]
-    req_any = [r for r in (m.get("requires_any") or []) if _checkable(kb, r)]
+    req_all = list(m.get("requires_all") or [])
+    req_any = list(m.get("requires_any") or [])
     if any(not is_done(kb, progress, r) for r in req_all):
         return False
     if req_any and not any(is_done(kb, progress, r) for r in req_any):
         return False
     rank = act_rank(m["story_point"]["act"])
-    if rank is not None and rank > act and not any(r in kb.missions for r in req_all):
-        return False
+    if rank is not None and rank > act:
+        # A later act opens only through its own requirements, and only on
+        # completions John or two matching signals confirmed, never on inference.
+        confirmed = set(progress.get("confirmed") or progress.get("completed", []))
+        mission_reqs = [r for r in req_all if r in kb.missions]
+        if not mission_reqs or not all(r in confirmed for r in mission_reqs):
+            return False
     return True
 
 

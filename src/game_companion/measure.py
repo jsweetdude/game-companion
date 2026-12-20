@@ -16,10 +16,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import oncourse
-from .costs import SpendingCap
+from .costs import CapReached, SpendingCap
 from .kb import KnowledgeBase
 from .match import Matcher, norm
-from .reader import FrameReader, prepare_jpeg
+from .reader import CreditTooLow, FrameReader, prepare_jpeg
 from .rules import Rules
 from .store import Store
 
@@ -84,12 +84,19 @@ def measure_frames(folder: Path, heights: list[int], answers: dict | None, out_d
     cap = SpendingCap(cap_usd)
     runs = {h: HeightRun(h) for h in heights}
     rows = []
+    stopped = None
+    readers = {h: FrameReader(height=h, cap=cap) for h in heights}
     for img in images_in(folder):
+        if stopped:
+            break
         raw = img.read_bytes()
         exp = (answers or {}).get(img.name)
         for h in heights:
-            reader = FrameReader(height=h, cap=cap)
-            res = reader.read(prepare_jpeg(raw, h), prepared=True)
+            try:
+                res = readers[h].read(raw)
+            except (CapReached, CreditTooLow) as e:
+                stopped = f"{type(e).__name__}: {e}"
+                break
             run = runs[h]
             run.reads += 1
             run.ms.append(res.ms)
@@ -122,6 +129,8 @@ def measure_frames(folder: Path, heights: list[int], answers: dict | None, out_d
         }
         for h, r in runs.items()
     }
+    if stopped:
+        summary["stopped"] = stopped
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / f"frames-{stamp}.json").write_text(json.dumps({"folder": str(folder), "summary": summary, "rows": rows}, indent=1))
@@ -130,7 +139,7 @@ def measure_frames(folder: Path, heights: list[int], answers: dict | None, out_d
 
 
 def frames_markdown(folder: Path, summary: dict) -> str:
-    heights = list(summary)
+    heights = [h for h in summary if h != "stopped"]
     lines = [f"# Frame reading test: {folder.name}", "", "| | " + " | ".join(f"{h}p" for h in heights) + " |", "|---|" + "---|" * len(heights)]
     for key, label in [("reads", "Reads"), ("errors", "Errors"), ("median_ms", "Median time (ms)"), ("cost_per_read", "Cost per read ($)"), ("input_tokens_per_read", "Input tokens per read"), ("notices", "Notices found")]:
         lines.append(f"| {label} | " + " | ".join(str(summary[h][key]) for h in heights) + " |")
@@ -188,23 +197,30 @@ def replay(
         store.add_event("goal", {"goal_id": goal}, t0)
     last = None
     reads = errors = 0
-    for i, img in enumerate(imgs):
-        ts = frame_ts(img, t0 + i)
-        if last is not None and ts - last < interval:
-            continue
-        last = ts
-        res = reader.read(img.read_bytes())
-        store.add_reading(source="replay", frame=img.name, result=res, ts=ts)
-        reads += 1
-        if res.reading:
-            rules.apply(res.reading, ts)
-        else:
-            errors += 1
-    rules.finish(last)
-    return replay_report(store, kb, matcher, folder, reads, errors, out_dir)
+    stopped = None
+    try:
+        for i, img in enumerate(imgs):
+            ts = frame_ts(img, t0 + i)
+            if last is not None and ts - last < interval:
+                continue
+            last = ts
+            res = reader.read(img.read_bytes())
+            store.add_reading(source="replay", frame=img.name, result=res, ts=ts)
+            reads += 1
+            if res.reading:
+                rules.apply(res.reading, ts)
+            else:
+                errors += 1
+    except (CapReached, CreditTooLow) as e:
+        stopped = f"{type(e).__name__}: {e}"
+    finally:
+        rules.finish(last)
+    report = replay_report(store, kb, matcher, folder, reads, errors, out_dir, stopped)
+    store.close_session()
+    return report
 
 
-def replay_report(store: Store, kb: KnowledgeBase, matcher: Matcher, folder: Path, reads: int, errors: int, out_dir: Path | None) -> dict:
+def replay_report(store: Store, kb: KnowledgeBase, matcher: Matcher, folder: Path, reads: int, errors: int, out_dir: Path | None, stopped: str | None = None) -> dict:
     evs = store.events()
     kinds = Counter(e["kind"] for e in evs)
     readings = list(reversed(store.recent_readings(100000)))
@@ -238,6 +254,7 @@ def replay_report(store: Store, kb: KnowledgeBase, matcher: Matcher, folder: Pat
         "on_course": dict(states),
         "sonnet_calls_estimate": sonnet_calls,
         "sonnet_calls_per_hour": round(sonnet_calls / span_h, 1) if span_h else None,
+        "stopped": stopped,
     }
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)

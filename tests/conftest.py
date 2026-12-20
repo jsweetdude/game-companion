@@ -52,6 +52,7 @@ MISSIONS = [
     mission("mission.act2-door", "Open Door", "act2", requires=["mission.hunt-2"], level=10),
     mission("mission.dojo-a", "Dojo Path", "act1", "side", requires=["mission.start"], unlocks=["building.dojo"], board="People of Alpha"),
     mission("mission.dojo-late", "Dojo Late", "act2", requires=["mission.act2-door"], unlocks=["building.dojo"]),
+    mission("mission.act2-forge", "Smith Road", "act2", requires=["mission.forge-quest"], level=12),
 ]
 
 ENTITIES = [

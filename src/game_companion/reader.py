@@ -14,10 +14,10 @@ from dataclasses import dataclass
 from typing import Literal, Optional
 
 import anthropic
-from PIL import Image
-from pydantic import BaseModel, Field
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field, ValidationError
 
-from .costs import SpendingCap, cost_of
+from .costs import MAX_CALL_USD, SpendingCap, cost_of, require_price
 
 Screen = Literal[
     "gameplay",
@@ -105,6 +105,15 @@ class CreditTooLow(RuntimeError):
     """The Console organization has no credit the call can use."""
 
 
+class BadFrame(ValueError):
+    """The bytes are not an image the reader can use."""
+
+
+def is_low_credit(e: anthropic.APIStatusError) -> bool:
+    msg = str(e).lower()
+    return e.status_code == 402 or "credit balance is too low" in msg or "billing_error" in msg
+
+
 @dataclass
 class ReadResult:
     reading: FrameReading | None
@@ -116,10 +125,18 @@ class ReadResult:
     request_id: str | None = None
 
 
+MAX_SIDE = 8000
+
+
 def prepare_jpeg(image_bytes: bytes, height: int) -> bytes:
     """Scale a frame to the given height (16:9) and encode it as JPEG."""
-    img = Image.open(io.BytesIO(image_bytes))
-    img = img.convert("RGB")
+    try:
+        img = Image.open(io.BytesIO(image_bytes))
+        if not (16 <= img.width <= MAX_SIDE and 16 <= img.height <= MAX_SIDE):
+            raise BadFrame(f"frame is {img.width}x{img.height}")
+        img = img.convert("RGB")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as e:
+        raise BadFrame(str(e)) from e
     if img.height != height:
         width = round(img.width * height / img.height)
         img = img.resize((width, height), Image.Resampling.LANCZOS)
@@ -136,6 +153,7 @@ class FrameReader:
         cap: SpendingCap | None = None,
         client: anthropic.Anthropic | None = None,
     ):
+        require_price(model)
         self.model = model
         self.height = height
         self.cap = cap
@@ -143,11 +161,13 @@ class FrameReader:
         self.client = client or anthropic.Anthropic(max_retries=2, timeout=30.0)
 
     def read(self, image_bytes: bytes, prepared: bool = False) -> ReadResult:
-        if self.cap:
-            self.cap.check()
-        jpeg = image_bytes if prepared else prepare_jpeg(image_bytes, self.height)
-        data = base64.standard_b64encode(jpeg).decode("ascii")
         t0 = time.monotonic()
+        try:
+            jpeg = image_bytes if prepared else prepare_jpeg(image_bytes, self.height)
+        except BadFrame as e:
+            return self._failed(t0, f"bad frame: {e}")
+        data = base64.standard_b64encode(jpeg).decode("ascii")
+        held = self.cap.reserve(MAX_CALL_USD[self.model]) if self.cap else 0.0
         try:
             resp = self.client.messages.parse(
                 model=self.model,
@@ -165,19 +185,22 @@ class FrameReader:
                 ],
                 output_format=FrameReading,
             )
-        except anthropic.BadRequestError as e:
-            if "credit balance is too low" in str(e).lower():
-                raise CreditTooLow(str(e)) from e
-            return self._failed(t0, f"bad request: {e}")
         except anthropic.APIStatusError as e:
+            self._settle(held, 0.0)  # the API refused it: nothing billed
+            if is_low_credit(e):
+                raise CreditTooLow(str(e)) from e
             return self._failed(t0, f"API error {e.status_code}: {e}")
         except anthropic.APIConnectionError as e:
+            self._settle(held, None)  # may or may not have run: keep the reservation
             return self._failed(t0, f"connection error: {e}")
+        except (ValidationError, ValueError) as e:
+            # A billed reply whose JSON did not parse (cut off, or malformed).
+            self._settle(held, None)
+            return self._failed(t0, f"reply did not parse: {type(e).__name__}")
         ms = int((time.monotonic() - t0) * 1000)
         usage = _usage_dict(resp.usage)
         cost = cost_of(self.model, resp.usage)
-        if self.cap:
-            self.cap.add(cost)
+        self._settle(held, cost)
         rid = getattr(resp, "_request_id", None)
         if resp.stop_reason == "refusal":
             return ReadResult(None, self.model, usage, cost, ms, "refused", rid)
@@ -187,6 +210,10 @@ class FrameReader:
         if reading is None:
             return ReadResult(None, self.model, usage, cost, ms, "no structured reply", rid)
         return ReadResult(reading, self.model, usage, cost, ms, None, rid)
+
+    def _settle(self, held: float, actual: float | None) -> None:
+        if self.cap:
+            self.cap.settle(held, actual)
 
     def _failed(self, t0: float, msg: str) -> ReadResult:
         return ReadResult(None, self.model, {}, 0.0, int((time.monotonic() - t0) * 1000), msg)

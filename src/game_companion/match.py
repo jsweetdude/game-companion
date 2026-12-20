@@ -45,6 +45,11 @@ class Matcher:
         """The mission id a tracker title names, or None."""
         return self._lookup(self._missions, title, prefer)
 
+    def exact_mission(self, title: str | None) -> str | None:
+        """Only an exact (normalized) title match, for evidence that can open something new."""
+        hits = self._missions.get(norm(title))
+        return hits[0] if hits and len(hits) == 1 else None
+
     def place(self, name: str | None) -> str | None:
         return self._lookup(self._places, name, None)
 
@@ -54,10 +59,12 @@ class Matcher:
             return None
         hits = table.get(key)
         if not hits:
-            best = process.extractOne(key, table.keys(), scorer=Levenshtein.distance, score_cutoff=allowed_typos(key))
-            if not best:
+            near = process.extract(key, table.keys(), scorer=Levenshtein.distance, score_cutoff=allowed_typos(key), limit=2)
+            if not near:
                 return None
-            hits = table[best[0]]
+            if len(near) > 1 and near[0][1] == near[1][1]:
+                return None  # two titles equally close to the misread: unknown, not a coin toss
+            hits = table[near[0][0]]
         if len(hits) == 1:
             return hits[0]
         if prefer:

@@ -26,12 +26,14 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--record", type=Path, help="Also save every frame (1 a second) to this folder.")
     c.add_argument("--fps", type=float, default=1.0, help="Frames a second taken from the card.")
     c.add_argument("--no-send", action="store_true", help="Record only; send nothing.")
+    c.add_argument("--key", help="The key `serve --host` printed, when the service is open to other devices.")
 
     sub.add_parser("devices", help="List the cameras and microphones macOS shows.")
 
     r = sub.add_parser("read", help="Read image files with the frame reader and print the fields.")
     r.add_argument("images", nargs="+", type=Path)
     r.add_argument("--height", type=int, default=None)
+    r.add_argument("--cap", type=float, default=0.25, help="Dollar cap for this command.")
 
     p = sub.add_parser("progress", help="Show or set John's progress.")
     psub = p.add_subparsers(dest="pcmd", required=True)
@@ -70,8 +72,11 @@ def cmd_serve(st: config.Settings, args) -> int:
     from .server import make
 
     host = args.host or st.host
-    app = make(st, with_reader=not args.no_reader)
-    print(f"Dashboard: http://{'127.0.0.1' if host == '0.0.0.0' else host}:{st.port}")
+    app, key = make(st, with_reader=not args.no_reader, host=host)
+    print(f"Dashboard on this Mac: http://127.0.0.1:{st.port}" + (f"/?key={key}" if key else ""))
+    if key:
+        print(f"Open to other devices on port {st.port}. Use that link (with this Mac's address) on the phone,")
+        print(f"and start capture with: game-companion capture --key {key}")
     uvicorn.run(app, host=host, port=st.port, log_level="warning")
     return 0
 
@@ -81,7 +86,7 @@ def cmd_capture(st: config.Settings, args) -> int:
 
     w, h = (int(x) for x in args.size.split("x"))
     server = args.server or f"http://127.0.0.1:{st.port}"
-    return run(args.device, server, w, h, args.interval or st.interval_s, args.record, args.fps, not args.no_send)
+    return run(args.device, server, w, h, args.interval or st.interval_s, args.record, args.fps, not args.no_send, args.key)
 
 
 def cmd_devices(st: config.Settings, args) -> int:
@@ -94,9 +99,10 @@ def cmd_devices(st: config.Settings, args) -> int:
 
 
 def cmd_read(st: config.Settings, args) -> int:
+    from .costs import SpendingCap
     from .reader import FrameReader
 
-    reader = FrameReader(st.reader_model, args.height or st.reader_height)
+    reader = FrameReader(st.reader_model, args.height or st.reader_height, SpendingCap(args.cap))
     for img in args.images:
         res = reader.read(img.read_bytes())
         out = {"file": img.name, "ms": res.ms, "cost": round(res.cost_usd, 6), "error": res.error}
@@ -137,15 +143,22 @@ def cmd_progress(st: config.Settings, args) -> int:
                 return 2
             prog["region"] = rid
         prog, inferred = mark_done(kb, prog, args.ids)
-        store.put_progress(prog)
+        with store.tx():
+            latest = store.progress()
+            prog["pending"] = [x for x in latest.get("pending", []) if x not in set(prog["completed"])]
+            prog["started"] = latest.get("started", [])
+            store.put_progress(prog)
         for mid, why in inferred:
             print(f"  also complete: {kb.missions[mid]['name']} ({why})")
     elif args.pcmd == "confirm":
-        prog, inferred = mark_done(kb, prog, args.ids)
-        store.put_progress(prog)
+        not_pending = [i for i in args.ids if i not in prog.get("pending", [])]
+        if not_pending:
+            print("Not waiting for confirmation:", ", ".join(not_pending), file=sys.stderr)
+            print("To mark a mission done that the companion never saw, use `progress done`.", file=sys.stderr)
+            return 2
+        store.update_progress(lambda p: mark_done(kb, p, args.ids)[0])
     elif args.pcmd == "reject":
-        prog["pending"] = [x for x in prog.get("pending", []) if x not in set(args.ids)]
-        store.put_progress(prog)
+        store.update_progress(lambda p: {**p, "pending": [x for x in p.get("pending", []) if x not in set(args.ids)]})
     prog = store.progress()
     names = lambda ids: ", ".join(kb.missions[i]["name"] for i in ids if i in kb.missions) or "none"
     print(f"Level {prog.get('level')}, {kb.region_name(prog.get('region')) or 'region unknown'}.")

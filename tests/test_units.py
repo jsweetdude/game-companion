@@ -101,7 +101,6 @@ def test_reader_refusal_and_cutoff_are_errors():
 
 
 def test_reader_credit_error_is_raised():
-    req = anthropic._models.FinalRequestOptions if False else None  # noqa: F841
     import httpx2
 
     resp = httpx2.Response(400, request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
@@ -147,7 +146,72 @@ def test_oncourse_closing_and_rising():
 
 
 def test_oncourse_segments():
-    pts = [oncourse.Point(0, "on"), oncourse.Point(60, "on"), oncourse.Point(120, "off"), oncourse.Point(300, "unknown")]
-    segs = oncourse.segments(pts, 0, 360, lambda t: str(int(t)))
-    assert [s["state"] for s in segs] == ["on", "off", "unknown"]
+    pts = [oncourse.Point(t, "on") for t in range(0, 120, 10)] + [oncourse.Point(t, "off") for t in range(120, 300, 10)]
+    segs = oncourse.segments(pts, 0, 300, lambda t: str(int(t)))
+    assert [s["state"] for s in segs] == ["on", "off"]
     assert segs[0]["min"] == 2.0 and segs[1]["min"] == 3.0
+
+
+def test_oncourse_gap_becomes_unknown():
+    pts = [oncourse.Point(0, "on"), oncourse.Point(10, "on")]
+    segs = oncourse.segments(pts, 0, 600, lambda t: str(int(t)))
+    assert segs[-1]["state"] == "unknown" and segs[-1]["min"] > 8
+
+
+def test_oncourse_needs_a_distance_now():
+    rs = [_rd(0, 30), _rd(10, None)]
+    assert oncourse.judge(rs, "mission.hunt-1", 10, _match) == "unknown"
+
+
+def test_match_tie_is_unknown(kb):
+    from game_companion.match import Matcher
+
+    m = Matcher(kb)
+    m._missions = {"road east": ["mission.a"], "road fast": ["mission.b"]}
+    assert m.mission("Road Last") is None
+
+
+def test_low_credit_402_pauses():
+    import httpx2
+
+    resp = httpx2.Response(402, request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+    exc = anthropic.APIStatusError("Your credit balance is too low to access the Anthropic API.", response=resp, body=None)
+    r = FrameReader(client=SimpleNamespace(messages=FakeMessages(exc=exc)))
+    with pytest.raises(CreditTooLow):
+        r.read(_png())
+
+
+def test_unparsable_reply_is_a_failed_read_and_keeps_its_cost():
+    from pydantic import ValidationError
+
+    try:
+        FrameReading.model_validate_json('{"screen": "gameplay", "tracker_ti')
+    except ValidationError as e:
+        exc = e
+    cap = SpendingCap(1.0)
+    r = FrameReader(client=SimpleNamespace(messages=FakeMessages(exc=exc)), cap=cap)
+    res = r.read(_png())
+    assert res.reading is None and "did not parse" in res.error
+    assert cap.spent > 0 and cap.reserved == 0
+
+
+def test_bad_frame_is_a_failed_read():
+    r = FrameReader(client=SimpleNamespace(messages=FakeMessages(_reply())))
+    res = r.read(b"not an image")
+    assert res.reading is None and res.error.startswith("bad frame")
+
+
+def test_cap_reserves_before_the_call():
+    cap = SpendingCap(0.005)
+    held = cap.reserve(0.004)
+    with pytest.raises(CapReached):
+        cap.reserve(0.004)  # a second call in flight would overshoot
+    cap.settle(held, 0.0003)
+    assert cap.spent == pytest.approx(0.0003) and cap.reserved == 0
+
+
+def test_unpriced_model_is_refused():
+    from game_companion.costs import UnpricedModel
+
+    with pytest.raises(UnpricedModel):
+        FrameReader(model="claude-unknown-9", client=SimpleNamespace(messages=FakeMessages(_reply())))

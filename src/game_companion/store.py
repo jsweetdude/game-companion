@@ -12,8 +12,9 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS readings (
@@ -55,6 +56,9 @@ CREATE INDEX IF NOT EXISTS events_session ON events(session, ts);
 """
 
 DEFAULT_PROGRESS = {
+    # Completions John stated or confirmed, and those the rules confirmed from two signals.
+    "confirmed": [],
+    # confirmed plus what they imply (see progress.infer_completed).
     "completed": [],
     # Completions seen on screen but not yet confirmed by a second signal or by John.
     "pending": [],
@@ -68,26 +72,48 @@ class Store:
     def __init__(self, path: Path | str):
         self.path = str(path)
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None, timeout=10)
         self._db.row_factory = sqlite3.Row
+        self._depth = 0
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
-            self._db.commit()
         self.session = self._open_session()
+
+    @contextmanager
+    def tx(self):
+        """One write transaction; nested calls join the outer one.
+
+        BEGIN IMMEDIATE takes SQLite's write lock up front, so a read-modify-write
+        here cannot interleave with another process (the CLI confirming a mission).
+        """
+        with self._lock:
+            outer = self._depth == 0
+            if outer:
+                self._db.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield self
+            except BaseException:
+                self._depth -= 1
+                if outer:
+                    self._db.execute("ROLLBACK")
+                raise
+            self._depth -= 1
+            if outer:
+                self._db.execute("COMMIT")
+
+    def _write(self, sql: str, args: tuple) -> sqlite3.Cursor:
+        with self.tx():
+            return self._db.execute(sql, args)
 
     # Sessions --------------------------------------------------------------
 
     def _open_session(self) -> int:
-        with self._lock:
-            cur = self._db.execute("INSERT INTO sessions(started) VALUES (?)", (time.time(),))
-            self._db.commit()
-            return int(cur.lastrowid)
+        return int(self._write("INSERT INTO sessions(started) VALUES (?)", (time.time(),)).lastrowid)
 
     def close_session(self) -> None:
-        with self._lock:
-            self._db.execute("UPDATE sessions SET ended=? WHERE id=?", (time.time(), self.session))
-            self._db.commit()
+        self._write("UPDATE sessions SET ended=? WHERE id=?", (time.time(), self.session))
 
     def session_started(self) -> float:
         with self._lock:
@@ -102,13 +128,10 @@ class Store:
         return json.loads(row["value"]) if row else default
 
     def put(self, key: str, value: Any) -> None:
-        with self._lock:
-            self._db.execute(
-                "INSERT INTO kv(key, value, ts) VALUES (?, ?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, ts=excluded.ts",
-                (key, json.dumps(value, sort_keys=True), time.time()),
-            )
-            self._db.commit()
+        self._write(
+            "INSERT INTO kv(key, value, ts) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, ts=excluded.ts",
+            (key, json.dumps(value, sort_keys=True), time.time()),
+        )
 
     def progress(self) -> dict:
         p = dict(DEFAULT_PROGRESS)
@@ -117,16 +140,26 @@ class Store:
 
     def put_progress(self, p: dict) -> None:
         p = dict(p)
-        p["completed"] = sorted(set(p.get("completed", [])))
+        p["confirmed"] = sorted(set(p.get("confirmed", [])))
+        p["completed"] = sorted(set(p.get("completed", [])) | set(p["confirmed"]))
         p["pending"] = [x for x in p.get("pending", []) if x not in set(p["completed"])]
         self.put("progress", p)
+
+    def update_progress(self, fn: Callable[[dict], dict | None]) -> dict:
+        """Read, change and write progress in one transaction."""
+        with self.tx():
+            p = self.progress()
+            out = fn(p)
+            p = out if out is not None else p
+            self.put_progress(p)
+            return self.progress()
 
     # Readings and events ---------------------------------------------------
 
     def add_reading(self, *, source: str, frame: str | None, result, ts: float | None = None) -> int:
         r = result.reading
         u = result.usage or {}
-        with self._lock:
+        with self.tx():
             cur = self._db.execute(
                 "INSERT INTO readings(ts, session, source, frame, screen, data, model, input_tokens, output_tokens,"
                 " cache_read, cache_write, cost, ms, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -147,16 +180,13 @@ class Store:
                     result.error,
                 ),
             )
-            self._db.commit()
             return int(cur.lastrowid)
 
     def add_event(self, kind: str, data: dict | None = None, ts: float | None = None) -> None:
-        with self._lock:
-            self._db.execute(
-                "INSERT INTO events(ts, session, kind, data) VALUES (?,?,?,?)",
-                (ts or time.time(), self.session, kind, json.dumps(data or {}, sort_keys=True)),
-            )
-            self._db.commit()
+        self._write(
+            "INSERT INTO events(ts, session, kind, data) VALUES (?,?,?,?)",
+            (ts or time.time(), self.session, kind, json.dumps(data or {}, sort_keys=True)),
+        )
 
     def events(self, session: int | None = None, kinds: tuple[str, ...] | None = None) -> list[dict]:
         sql = "SELECT ts, kind, data FROM events WHERE session=?"

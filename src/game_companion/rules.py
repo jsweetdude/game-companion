@@ -1,9 +1,17 @@
 """Rules that compare each reading with the state so far and write events.
 
-Completion is the careful part, because it opens spoilers: a mission is
-marked complete only when a completion card names it (or names its target)
-and the tracker agrees, by having shown that mission before the card and
-moving off it afterward. Anything less becomes pending for John to confirm.
+Completion is the careful part, because it opens spoilers. A mission is
+marked complete only when both of these hold:
+
+1. A completion card names it: a QUEST/MISSION COMPLETED card with its title,
+   or a TARGET KILLED card whose name matches the tracked hunt's target.
+2. The tracker agrees: it showed that mission this session, within the last
+   few minutes before the card, and afterward it moved to another known
+   mission or stayed empty for two gameplay reads.
+
+Anything less goes to `pending` for John to confirm. A tracker title that
+matches only approximately can mark a mission started only if it is
+already open, so a misread can never surface a locked title.
 """
 
 from __future__ import annotations
@@ -12,15 +20,18 @@ import re
 import time
 from dataclasses import dataclass
 
+from . import ordering
 from .kb import KnowledgeBase
 from .match import Matcher, norm
 from .progress import mark_done
 from .reader import FrameReading
 from .store import Store
 
-COMPLETION_WORDS = re.compile(r"\b(quest|mission|target)\s+(completed?|killed|eliminated|assassinated)\b|\bcompleted\b", re.I)
+COMPLETION_CARD = re.compile(r"\b(quest|mission)\s+complete(d)?\b", re.I)
+TARGET_CARD = re.compile(r"\btarget\s+(killed|eliminated|assassinated)\b", re.I)
 CANDIDATE_TTL_S = 15 * 60
-TRACKER_OFF_READS = 2  # gameplay reads with the tracker off the mission before it counts as moved on
+TRACKER_FRESH_S = 10 * 60  # how recent the tracker must be to back a card
+TRACKER_OFF_READS = 2  # gameplay reads with no tracker after a card that count as moving on
 
 
 @dataclass
@@ -43,64 +54,69 @@ class Rules:
             self.store.add_event(kind, data, ts)
             events.append({"kind": kind, **data})
 
-        prog = self.store.progress()
-        prev_screen = (self.store.get("screen") or {}).get("screen")
-        if r.screen != prev_screen:
-            self.store.put("screen", {"screen": r.screen, "ts": ts})
-            emit("screen", screen=r.screen)
-
-        self._tracker(r, ts, prog, emit)
-        self._place(r, ts, prog, emit)
-        self._notice(r, ts, emit)
-        self._level(r, prog, emit)
-        if r.resources and any(v is not None for v in r.resources.model_dump().values()):
-            self.store.put("resources", {**r.resources.model_dump(), "ts": ts})
-            emit("resources", **r.resources.model_dump())
-        self._resolve_candidate(r, ts, emit)
+        with self.store.tx():
+            prev_screen = (self.store.get("screen") or {}).get("screen")
+            if r.screen != prev_screen:
+                self.store.put("screen", {"screen": r.screen, "ts": ts})
+                emit("screen", screen=r.screen)
+            self._tracker(r, ts, emit)
+            self._place(r, ts, emit)
+            self._notice(r, ts, emit)
+            self._level(r, emit)
+            if r.resources and any(v is not None for v in r.resources.model_dump().values()):
+                self.store.put("resources", {**r.resources.model_dump(), "ts": ts})
+                emit("resources", **r.resources.model_dump())
+            self._resolve_candidate(ts, emit)
         return Outcome(events, bool(events))
 
     def finish(self, ts: float | None = None) -> None:
-        """End of a session or replay: a completion still waiting on the tracker goes to John."""
-        cand = self.store.get("candidate")
-        if cand:
-            self._hold(cand["mission_id"], lambda kind, **d: self.store.add_event(kind, d, ts or time.time()), "session ended first")
+        """End of a session or replay, or a start after a crash: a completion
+        still waiting on the tracker goes to John."""
+        ts = ts or time.time()
+        with self.store.tx():
+            cand = self.store.get("candidate")
+            if cand:
+                self._hold(cand["mission_id"], lambda kind, **d: self.store.add_event(kind, d, ts), "session ended first")
 
     # Tracker -----------------------------------------------------------------
 
-    def _tracker(self, r: FrameReading, ts: float, prog: dict, emit) -> None:
+    def _tracker(self, r: FrameReading, ts: float, emit) -> None:
         if r.screen not in ("gameplay", "world_map"):
             return
         old = self.store.get("tracker") or {}
         title = (r.tracker_title or "").strip() or None
         if title is None:
             if r.screen == "gameplay":
-                miss = old.get("absent", 0) + 1
-                self.store.put("tracker", {**old, "absent": miss})
+                self.store.put("tracker", {**old, "absent": old.get("absent", 0) + 1})
             return
-        prefer = set(prog.get("started", [])) | (set(self.kb.missions) - set(prog.get("completed", [])))
-        mid = self.match.mission(title, prefer=prefer)
+        prog = self.store.progress()
+        act = ordering.current_act(self.kb, set(prog.get("completed", [])))
+        mid = self.match.mission(title, prefer=set(self.kb.missions) - set(prog.get("completed", [])))
+        exact = self.match.exact_mission(title)
+        if mid and mid != exact and not ordering.is_open(self.kb, mid, prog, act) and mid not in prog.get("completed", []):
+            mid = None  # an approximate match to something locked is not evidence
         new = {
             "title": title,
             "step": r.tracker_step,
             "mission_id": mid,
             "distance_m": r.compass_distance_m,
             "ts": ts,
+            "session": self.store.session,
             "absent": 0,
         }
         if norm(title) != norm(old.get("title")):
             emit("tracker", title=title, mission_id=mid, previous=old.get("mission_id"))
-            if mid and mid not in prog.get("started", []):
-                prog["started"] = sorted(set(prog.get("started", [])) | {mid})
-                self.store.put_progress(prog)
+            if mid and mid not in prog.get("started", []) and mid not in prog.get("completed", []):
+                self.store.update_progress(lambda p: {**p, "started": sorted(set(p.get("started", [])) | {mid})})
         elif r.tracker_step and norm(r.tracker_step) != norm(old.get("step")):
             emit("step", mission_id=mid, step=r.tracker_step)
-        if r.tracker_step is None:
-            new["step"] = old.get("step") if norm(title) == norm(old.get("title")) else None
+        if r.tracker_step is None and norm(title) == norm(old.get("title")):
+            new["step"] = old.get("step")
         self.store.put("tracker", new)
 
     # Places ------------------------------------------------------------------
 
-    def _place(self, r: FrameReading, ts: float, prog: dict, emit) -> None:
+    def _place(self, r: FrameReading, ts: float, emit) -> None:
         if not r.banner_text or r.screen != "gameplay":
             return
         name = r.banner_text.strip()
@@ -109,16 +125,11 @@ class Rules:
             self.store.put("place", {**old, "ts": ts})
             return
         pid = self.match.place(name)
-        region = None
-        if pid:
-            region = (self.kb.places[pid].get("location") or {}).get("region_id")
-        else:
-            region = self._region_of_landmark(name)
+        region = (self.kb.places[pid].get("location") or {}).get("region_id") if pid else self._region_of_landmark(name)
         self.store.put("place", {"name": name, "place_id": pid, "region_id": region, "ts": ts})
         emit("place", name=name, place_id=pid, region_id=region)
-        if region and region != prog.get("region"):
-            prog["region"] = region
-            self.store.put_progress(prog)
+        if region:
+            self.store.update_progress(lambda p: {**p, "region": region} if p.get("region") != region else p)
 
     def _region_of_landmark(self, name: str) -> str | None:
         key = norm(name)
@@ -126,9 +137,8 @@ class Rules:
             if key == norm(reg["name"]):
                 return rid
             for lm in reg.get("landmarks") or []:
-                if isinstance(lm, str) and norm(lm) == key:
-                    return rid
-                if isinstance(lm, dict) and norm(lm.get("name")) == key:
+                lm_name = lm if isinstance(lm, str) else (lm or {}).get("name")
+                if norm(lm_name) == key:
                     return rid
         return None
 
@@ -143,38 +153,46 @@ class Rules:
             return
         self.store.put("notice", {"text": text, "ts": ts})
         emit("notice", text=text)
-        if not COMPLETION_WORDS.search(text):
+        if not (COMPLETION_CARD.search(text) or TARGET_CARD.search(text)):
             return
         mid = self._mission_named_in(text)
-        if mid:
-            t = self.store.get("tracker") or {}
-            self.store.put(
-                "candidate",
-                {"mission_id": mid, "ts": ts, "seen_tracker": self._tracker_showed(mid), "absent0": t.get("absent", 0)},
-            )
-            emit("completion_seen", mission_id=mid)
+        if not mid:
+            return
+        old = self.store.get("candidate")
+        if old and old["mission_id"] != mid:
+            self._hold(old["mission_id"], emit, "another card came first")
+        t = self.store.get("tracker") or {}
+        backed = (
+            t.get("mission_id") == mid
+            and t.get("session") == self.store.session
+            and 0 <= ts - t.get("ts", 0) <= TRACKER_FRESH_S
+        )
+        self.store.put("candidate", {"mission_id": mid, "ts": ts, "seen_tracker": backed, "absent0": t.get("absent", 0)})
+        emit("completion_seen", mission_id=mid)
 
     def _mission_named_in(self, text: str) -> str | None:
-        """A mission the card names, or the tracked mission when the card names its target."""
-        tracker = self.store.get("tracker") or {}
-        tracked = tracker.get("mission_id")
-        for part in [p.strip() for p in text.split("/")]:
-            mid = self.match.mission(part)
+        """The mission a card names.
+
+        A QUEST COMPLETED card names the quest. A TARGET KILLED card names a
+        person: it credits the tracked hunt only when that name is the hunt's
+        target. A minor target's mission carries the person's name as its title.
+        """
+        parts = [p.strip() for p in text.split("/") if p.strip()]
+        for part in parts:
+            mid = self.match.exact_mission(part) or self.match.mission(part)
             if mid:
                 return mid
-        # A TARGET KILLED card names the person. Credit the tracked mission only when
-        # it belongs to a target hunt; the card and the tracker are the two signals.
-        if tracked:
-            m = self.kb.missions.get(tracked) or {}
-            if m.get("target_id") and re.search(r"target", text, re.I):
+        if TARGET_CARD.search(text):
+            tracked = (self.store.get("tracker") or {}).get("mission_id")
+            m = self.kb.missions.get(tracked or "") or {}
+            target = self.kb.entities.get(m.get("target_id") or "") or {}
+            ident = norm(target.get("identity"))
+            card = " " + norm(text) + " "
+            if ident and (f" {ident} " in card or any(len(w) >= 5 and f" {w} " in card for w in ident.split()[-1:])):
                 return tracked
         return None
 
-    def _tracker_showed(self, mid: str) -> bool:
-        t = self.store.get("tracker") or {}
-        return t.get("mission_id") == mid
-
-    def _resolve_candidate(self, r: FrameReading, ts: float, emit) -> None:
+    def _resolve_candidate(self, ts: float, emit) -> None:
         cand = self.store.get("candidate")
         if not cand:
             return
@@ -183,37 +201,38 @@ class Rules:
             self._hold(mid, emit, "no tracker change after the card")
             return
         if not cand.get("seen_tracker"):
-            # The tracker never showed this mission: one signal only.
-            self._hold(mid, emit, "the tracker never showed it")
+            self._hold(mid, emit, "the tracker did not show it just before the card")
             return
         t = self.store.get("tracker") or {}
-        switched = t.get("mission_id") != mid and t.get("ts", 0) > cand["ts"]
+        switched = t.get("mission_id") not in (None, mid) and t.get("ts", 0) > cand["ts"]
         gone = t.get("absent", 0) - cand.get("absent0", 0) >= TRACKER_OFF_READS
-        moved = switched or gone
-        if moved:
-            prog = self.store.progress()
-            prog, inferred = mark_done(self.kb, prog, [mid])
-            self.store.put_progress(prog)
+        if switched or gone:
+            inferred: list = []
+
+            def confirm(p):
+                nonlocal inferred
+                p, inferred = mark_done(self.kb, p, [mid])
+                return p
+
+            self.store.update_progress(confirm)
             self.store.put("candidate", None)
             emit("completed", mission_id=mid, inferred=[i for i, _ in inferred])
 
     def _hold(self, mid: str, emit, why: str) -> None:
         prog = self.store.progress()
         if mid not in prog.get("pending", []) and mid not in prog.get("completed", []):
-            prog["pending"] = prog.get("pending", []) + [mid]
-            self.store.put_progress(prog)
+            self.store.update_progress(lambda p: {**p, "pending": p.get("pending", []) + [mid]})
             emit("completion_pending", mission_id=mid, why=why)
         self.store.put("candidate", None)
 
     # Level ------------------------------------------------------------------------
 
-    def _level(self, r: FrameReading, prog: dict, emit) -> None:
+    def _level(self, r: FrameReading, emit) -> None:
         lvl = r.player_level
         if lvl is None:
             return
         trusted = r.screen == "inventory" or (r.notice_text and re.search(r"level", r.notice_text, re.I))
-        cur = prog.get("level") or 0
+        cur = self.store.progress().get("level") or 0
         if trusted and cur <= lvl <= max(cur, 1) + 5 and lvl != cur:
-            prog["level"] = lvl
-            self.store.put_progress(prog)
+            self.store.update_progress(lambda p: {**p, "level": lvl})
             emit("level", level=lvl)

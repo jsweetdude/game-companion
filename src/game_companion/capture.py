@@ -69,13 +69,13 @@ def jpeg_frames(stream):
             buf = buf[end + 2 :]
 
 
-def post_frame(server: str, jpeg: bytes, ts: float, trigger: str | None = None) -> bool:
-    req = urllib.request.Request(
-        server.rstrip("/") + "/api/frame",
-        data=jpeg,
-        method="POST",
-        headers={"Content-Type": "image/jpeg", "X-Source": "capture", "X-Frame-Ts": f"{ts:.3f}", **({"X-Trigger": trigger} if trigger else {})},
-    )
+def post_frame(server: str, jpeg: bytes, ts: float, trigger: str | None = None, key: str | None = None) -> bool:
+    headers = {"Content-Type": "image/jpeg", "X-Source": "capture", "X-Frame-Ts": f"{ts:.3f}"}
+    if trigger:
+        headers["X-Trigger"] = trigger
+    if key:
+        headers["X-Key"] = key
+    req = urllib.request.Request(server.rstrip("/") + "/api/frame", data=jpeg, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status == 200
@@ -92,6 +92,7 @@ def run(
     record: Path | None = None,
     fps: float = 1.0,
     send: bool = True,
+    key: str | None = None,
 ) -> int:
     video, _ = list_devices()
     if device not in video:
@@ -115,7 +116,7 @@ def run(
                 (record / f"{now:.3f}.jpg").write_bytes(jpeg)
                 recorded += 1
             if send and now - last_sent >= interval:
-                if post_frame(server, jpeg, now):
+                if post_frame(server, jpeg, now, key=key):
                     sent += 1
                     failed = 0
                 else:
@@ -126,15 +127,20 @@ def run(
             if frames % max(1, round(60 * fps)) == 0:
                 print(f"  sent {sent}, recorded {recorded}", flush=True)
     except KeyboardInterrupt:
-        pass
+        stopped_by_john = True
+    else:
+        stopped_by_john = False
     finally:
         proc.terminate()
         err = proc.stderr.read().decode(errors="replace").strip() if proc.stderr else ""
         proc.wait(timeout=5)
-    if err and sent == 0 and recorded == 0:
-        print("ffmpeg stopped before any frame arrived:\n" + err, file=sys.stderr)
+    if not stopped_by_john:
+        # ffmpeg ended on its own: the card went away, or never started.
+        print(f"Capture stopped by itself after {frames} frames." + (f" ffmpeg said:\n{err}" if err else ""), file=sys.stderr)
         if "not authorized" in err.lower() or "permission" in err.lower():
             print("Allow camera access for Terminal in System Settings > Privacy & Security > Camera.", file=sys.stderr)
+        else:
+            print("Check the card's USB cable, then run this again.", file=sys.stderr)
         return 1
     print(f"Stopped. Sent {sent} frames, recorded {recorded}.")
     return 0
