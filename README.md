@@ -62,4 +62,13 @@ The tests use a small made-up knowledge base, so they never touch the game's sto
 
 ## Spoilers
 
-Progress only grows on evidence: a completion card and a tracker change that agree, everything a completed mission required, or the one recorded way to something John already has. Anything weaker waits for `game-companion progress confirm`. The dashboard shows names, levels, places, a mission's first or current step and short summaries written to reveal nothing past the thing itself. Locked objectives have no titles. Outcome summaries, target identities, notes, choices and unlock links never reach the page.
+Two gates in code, on both sides of the model (`spoilers.py`):
+
+- **The field filter (`Gate`).** Every reader of the knowledge base, the dashboard and the planner alike, gets records only through it. A locked mission shows only that it exists. An open one shows its name, level, place, a short summary written to reveal nothing past itself, its guide link and its steps up to the one John is on. Outcomes, choices, target identities and story blocks open only on completions John confirmed (or that a confirmed mission strictly required), never on an inference. Build notes never leave the knowledge base.
+- **The answer check (`Checker`).** A list of names and titles John hasn't reached, built from the locked records. Every sentence the planner writes is checked before it is shown or spoken; a hit stops the answer there. The dashboard's payload passes the same check, and any string that fails is replaced.
+
+Progress only grows on evidence: a completion card and a tracker change that agree, everything a completed mission required, or the one recorded way to something John already has. Anything weaker waits for `game-companion progress confirm`.
+
+`game-companion leaktest` asks Sonnet 20 leading questions through both gates and reports how often the model named something locked (caught) and how often the final answer still did (must be zero). The report holds no answer text; the raw answers go to a file marked SPOILERS.
+
+The check matches names and titles, so a spoiler phrased without them gets past it; the planner's instructions carry that case.

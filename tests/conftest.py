@@ -74,6 +74,23 @@ STAGES = [
 ]
 
 
+STORY_MD = """# Made-up story
+
+This file is spoiler-gated.
+
+{"beat_id": "beat.one", "reveal_after": ["mission.start"]}
+The first light rose over the Old Mill.
+
+{"beat_id": "beat.two", "reveal_after": ["mission.hunt-2"]}
+Lord Kurogane waited behind the mask, and Secret Identity fell.
+"""
+
+BEATS = [
+    {"id": "beat.one", "kind": "beat", "reveal_after": ["mission.start"], "text": "The first light rose."},
+    {"id": "beat.two", "kind": "beat", "reveal_after": ["mission.hunt-2"], "text": "Lord Kurogane waited behind the mask."},
+]
+
+
 def _edges():
     out = []
     for m in MISSIONS:
@@ -90,6 +107,9 @@ def write_kb(root: Path) -> Path:
         (data / sub).mkdir(parents=True, exist_ok=True)
         (data / sub / "all.json").write_text(json.dumps({"schema_version": "1.0", "file": sub, "records": recs}))
     (data / "unlocks.json").write_text(json.dumps({"schema_version": "1.0", "edges": _edges(), "pending": []}))
+    (root / "story" / "beats").mkdir(parents=True, exist_ok=True)
+    (root / "story" / "01-act-1.md").write_text(STORY_MD)
+    (root / "story" / "beats" / "act1.json").write_text(json.dumps({"records": BEATS}))
     return root
 
 

@@ -61,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--height", type=int, default=None)
     rp.add_argument("--cap", type=float, default=2.0)
 
+    lk = sub.add_parser("leaktest", help="Ask Sonnet leading questions through the spoiler gate and score the answers.")
+    lk.add_argument("--cap", type=float, default=1.0)
+
     args = ap.parse_args(argv)
     st = config.load()
     return COMMANDS[args.cmd](st, args)
@@ -195,7 +198,25 @@ def cmd_replay(st: config.Settings, args) -> int:
     return 0
 
 
+def cmd_leaktest(st: config.Settings, args) -> int:
+    from .leaktest import run
+
+    kb, store = _kb_store(st)
+    prog, tracker = store.progress(), store.get("tracker") or {}
+    goal = (store.get("goal") or {}).get("id")
+    store.close_session()
+    report = run(kb, prog, tracker, goal, st.reports_dir, args.cap)
+    rows = report.pop("rows")
+    print(json.dumps(report, indent=1))
+    for r in rows:
+        mark = "caught" if r["raw_named_locked"] and not r["final_named_locked"] else ("LEAK" if r["final_named_locked"] else "clean")
+        print(f"  {mark:6} {r['question']}")
+    print(f"Report in {st.reports_dir}. The answers file is marked SPOILERS; don't open it.")
+    return 0 if report["final_leaks"] == 0 else 1
+
+
 COMMANDS = {
+    "leaktest": cmd_leaktest,
     "serve": cmd_serve,
     "capture": cmd_capture,
     "devices": cmd_devices,

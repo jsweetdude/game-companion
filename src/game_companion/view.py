@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from . import oncourse, ordering
 from .kb import KnowledgeBase
 from .match import Matcher, norm
+from .spoilers import Checker, Gate
 from .store import Store
 
 ART = {
@@ -90,14 +91,24 @@ class View:
         self.kb = kb
         self.store = store
         self.match = matcher or Matcher(kb)
+        self.gate: Gate | None = None
+        self._checker: tuple[str, Checker] | None = None
+
+    def checker(self, gate: Gate) -> Checker:
+        """The answer check for this progress, rebuilt only when progress changes."""
+        key = "|".join(sorted(gate.completed)) + "#" + "|".join(sorted(gate.certain)) + "#" + "|".join(sorted(gate.started))
+        if not self._checker or self._checker[0] != key:
+            self._checker = (key, Checker(gate))
+        return self._checker[1]
 
     # Public ------------------------------------------------------------------
 
     def snapshot(self, now: float | None = None, status: dict | None = None) -> dict:
         now = now or time.time()
         prog = self.store.progress()
-        plan = ordering.plan(self.kb, prog)
         tracker = self.store.get("tracker") or {}
+        self.gate = Gate(self.kb, prog, tracker)
+        plan = self.gate.plan
         rank_ids = [r.id for r in plan.ranked]
         why = {r.id: r.why for r in plan.ranked}
         suggested = set(rank_ids[:3])
@@ -124,7 +135,7 @@ class View:
         for e in extras:
             tips[e["id"]] = self._tips(e["id"], prog, tracker, e)
 
-        return {
+        snap = {
             "player": {
                 "level": prog.get("level"),
                 "hero": (prog.get("hero") or "naoe").capitalize(),
@@ -145,6 +156,7 @@ class View:
             "pendingCount": len(prog.get("pending", [])),
             "status": self._status(now, status or {}),
         }
+        return scrub(snap, self.checker(self.gate))
 
     # Objectives ----------------------------------------------------------------
 
@@ -193,7 +205,7 @@ class View:
                 g["total"] += 1
                 if m["id"] in completed:
                     g["done"] += 1
-                    g["items"].append({"id": m["id"], "name": m["name"], "status": "done", "ctx": m.get("voice_summary")})
+                    g["items"].append({"id": m["id"], "name": m["name"], "status": "done", "ctx": (self.gate.mission(m["id"]) or {}).get("voice_summary")})
                 elif m["id"] in plan.open or m["id"] in started:
                     g["items"].append(self._item(m, prog, tracker, why, suggested))
                 else:
@@ -245,6 +257,7 @@ class View:
         return "side"
 
     def _item(self, m: dict, prog: dict, tracker: dict, why: dict, suggested: set) -> dict:
+        m = self.gate.mission(m["id"]) or m
         lvl = m.get("recommended_level")
         gap = ordering.level_gap(lvl, prog.get("level"))
         region_id = (m.get("location") or {}).get("region_id")
@@ -266,9 +279,9 @@ class View:
 
     def _step(self, m: dict, tracker: dict) -> str | None:
         if tracker.get("mission_id") == m["id"] and tracker.get("step"):
-            return tracker["step"]
-        steps = m.get("steps") or []
-        return steps[0]["text"] if steps else None
+            return tracker["step"]  # copied from John's own screen
+        steps = self.gate.steps(m["id"]) if self.gate else []
+        return steps[-1]["text"] if steps else None
 
     # Hideout ----------------------------------------------------------------------
 
@@ -395,7 +408,9 @@ class View:
             if it.get("ctx"):
                 rows.append({"k": "Gives", "t": it["ctx"]})
             return {"rows": rows}
-        rec = self.kb.get(rid) or {}
+        rec = (self.gate.mission(rid) if rid in self.kb.missions else self.gate.place(rid)) or {}
+        if rec.get("status") == "locked":
+            return {"rows": []}
         lvl = rec.get("recommended_level")
         if lvl and level:
             gap = lvl - level
@@ -509,3 +524,22 @@ class View:
         if not warning and extra.get("capture_seen") and last_frame and now - last_frame > CAPTURE_STALE_S:
             warning = "Capture stopped. Check the capture window in Terminal."
         return {"warning": warning, "cost": round(self.store.session_cost(), 4)}
+
+
+HIDDEN = "Hidden until you get there"
+# Internal keys: ids of things already visible, art paths, states. Never shown as text.
+KEEP_KEYS = {"id", "goal", "rank", "nearby", "src", "art", "regionId", "state", "status", "tone", "defaultMode", "goalPoint"}
+
+
+def scrub(obj, checker: Checker):
+    """Last gate before the page: any text naming something John hasn't reached is replaced,
+    and a link that names one is dropped."""
+    if isinstance(obj, dict):
+        if "url" in obj and isinstance(obj["url"], str) and checker.check(obj["url"]):
+            return None
+        return {k: (v if k in KEEP_KEYS else scrub(v, checker)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [x for x in (scrub(v, checker) for v in obj) if x is not None]
+    if isinstance(obj, str) and checker.check(obj):
+        return HIDDEN
+    return obj
