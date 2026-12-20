@@ -53,10 +53,10 @@ class Ears:
             return self._model
 
     def hear(self, audio: bytes) -> Heard:
-        """Any browser recording (webm/ogg/mp4/wav) to text."""
+        """Any browser recording (webm/ogg/mp4/wav) to text. Time includes decoding."""
+        t0 = time.monotonic()
         samples = to_samples16k(audio)
         model = self.load()
-        t0 = time.monotonic()
         segments, info = model.transcribe(samples, language="en", beam_size=1, vad_filter=True, condition_on_previous_text=False)
         text = " ".join(s.text.strip() for s in segments).strip()
         return Heard(text, int((time.monotonic() - t0) * 1000), float(getattr(info, "duration", 0.0) or 0.0))
@@ -67,7 +67,8 @@ def to_samples16k(audio: bytes):
     import numpy as np
 
     proc = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
+        # -t caps the decoded audio at 30 seconds, whatever the upload's size.
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-t", "30", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
         input=audio,
         capture_output=True,
         timeout=20,

@@ -19,13 +19,16 @@ from typing import Callable, Iterable
 
 import anthropic
 
-from .costs import MAX_CALL_USD, SpendingCap, cost_of, require_price
+from .costs import PRICES, SpendingCap, cost_of, require_price
+from .reader import CreditTooLow, is_low_credit
 from .kb import KnowledgeBase
 from .spoilers import Checker, Gate, scrub
 
 MODEL = "claude-sonnet-5-5"
 SAFE_LINE = "That's past where you are in the story, so I'll keep it for when you get there."
 DETAIL_MARK = "DETAIL:"
+MAX_OUTPUT = 2000
+HISTORY_CHARS = 600
 
 INSTRUCTIONS = """\
 You are a quiet companion for someone playing Assassin's Creed Shadows on a PS5. They play mainly as Naoe. You help them pick what to do next and get through what they are doing. They are mid-game and do not want spoilers.
@@ -123,8 +126,8 @@ class Planner:
         for h in history:
             # Earlier answers are replayed only if they still pass today's check.
             if checker.clean(h.get("q")) and checker.clean(h.get("a")):
-                messages.append({"role": "user", "content": h["q"]})
-                messages.append({"role": "assistant", "content": h["a"]})
+                messages.append({"role": "user", "content": h["q"][:HISTORY_CHARS]})
+                messages.append({"role": "assistant", "content": h["a"][:HISTORY_CHARS]})
         content: list[dict] = []
         if frame_jpeg:
             content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(frame_jpeg).decode()}})
@@ -179,9 +182,15 @@ class Planner:
                 say(sent.strip())
             buf = parts[-1]
 
-        held = self.cap.reserve(MAX_CALL_USD[self.model]) if self.cap else 0.0
+        held = self.cap.reserve(self._worst_case(system, messages)) if self.cap else 0.0
         try:
             final = self._stream(system, messages, effort, feed)
+        except anthropic.APIStatusError as e:
+            if self.cap:
+                self.cap.settle(held, 0.0)  # refused: nothing billed
+            if is_low_credit(e):
+                raise CreditTooLow(str(e)) from e
+            raise
         except BaseException:
             if self.cap:
                 self.cap.settle(held, None)
@@ -217,10 +226,19 @@ class Planner:
             raw="".join(raw_parts),
         )
 
+    def _worst_case(self, system, messages) -> float:
+        """Most this call can cost: every input token written to the cache, plus full output."""
+        price = PRICES[self.model]
+        chars = len(json.dumps(system)) + len(json.dumps([m for m in messages if isinstance(m.get("content"), str)]))
+        images = sum(1 for m in messages if isinstance(m.get("content"), list) for b in m["content"] if b.get("type") == "image")
+        text = sum(len(b.get("text", "")) for m in messages if isinstance(m.get("content"), list) for b in m["content"])
+        tokens = (chars + text) / 3 + images * 4784
+        return (tokens * price.cache_write + MAX_OUTPUT * price.output) / 1_000_000
+
     def _stream(self, system, messages, effort: str, feed: Callable[[str], None]):
         with self.client.beta.messages.stream(
             model=self.model,
-            max_tokens=2000,
+            max_tokens=MAX_OUTPUT,
             system=system,
             messages=messages,
             output_config={"effort": effort},

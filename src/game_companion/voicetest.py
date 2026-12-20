@@ -53,9 +53,9 @@ def run(kb: KnowledgeBase, progress: dict, tracker: dict, goal: str | None, out_
             heard = ears.hear(spoken(q, Path(tmp)))
             t = time_plain(planner, gate, checker, heard.text, goal, state)
             row = {"question": q, "heard": heard.text, "stt_ms": heard.ms, "plain_first_ms": t.first_text_ms}
-            row["plain_to_first_word_ms"] = heard.ms + (t.first_text_ms or 0)
+            row["plain_to_first_word_ms"] = heard.ms + t.first_text_ms if t.first_text_ms else None  # no sentence: excluded
             if sdk:
-                s = time_sdk(planner, gate, heard.text, goal, state)
+                s = time_sdk(planner, gate, heard.text, goal, state, planner.cap)
                 row.update({"sdk_first_ms": s.first_text_ms, "sdk_total_ms": s.total_ms, "sdk_auth": s.auth, "sdk_error": s.error})
                 row["sdk_to_first_word_ms"] = heard.ms + (s.first_text_ms or 0) if s.first_text_ms else None
             rows.append(row)

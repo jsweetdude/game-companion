@@ -7,6 +7,8 @@ const Talk = {
   listeners: new Set(),
   speak: true,
   voice: null,
+  speakId: null,   // only the answer to the latest spoken question is voiced
+  notes: [],
   seen: new Set(),
   emit() { for (const f of this.listeners) f(); },
   onMessage(m) {
@@ -14,7 +16,7 @@ const Talk = {
     if (m.type === "sentence") {
       const t = CHAT.find(x => x.id === m.id);
       if (t) { t.spoken = (t.spoken ? t.spoken + " " : "") + m.sentence; t.state = "answering"; }
-      if (this.speak && m.speak) this.say(m.sentence);
+      if (this.speak && m.speak && m.id === this.speakId && !Mic.rec) this.say(m.sentence);
       this.emit();
       return;
     }
@@ -51,29 +53,45 @@ function useTalk() {
   return CHAT;
 }
 
-async function askText(text) {
-  Talk.hush();
-  const r = await postJSON("/api/ask", { text });
-  return r.ok;
+function note(text) {
+  CHAT.push({ id: "note-" + Date.now(), q: "", spoken: "", error: text, state: "done" });
+  Talk.emit();
 }
 
-/* Recording: MediaRecorder from the laptop microphone while the key or button is held. */
+async function askText(text) {
+  Talk.hush();
+  Talk.speakId = null;
+  try {
+    const r = await postJSON("/api/ask", { text });
+    if (!r.ok) { note(r.status === 429 ? "Still answering the last questions. Try again in a moment." : "Couldn't send that question."); return false; }
+    return true;
+  } catch (e) { note("The companion isn't answering. Is it still running?"); return false; }
+}
+
+/* Recording: MediaRecorder from the laptop microphone while the key or button is held.
+   The hold is tracked across the permission prompt, and the microphone is released after each question. */
 const Mic = {
-  rec: null, chunks: [], stream: null, busy: false,
+  rec: null, chunks: [], stream: null, busy: false, holding: false,
   async start() {
-    if (this.rec || this.busy) return false;
+    if (this.rec || this.busy || this.holding) return false;
+    this.holding = true;
     Talk.hush();
+    Talk.speakId = null;
+    let stream;
     try {
-      this.stream = this.stream || await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-    } catch (e) { return false; }
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    } catch (e) { this.holding = false; note("Allow the microphone for this page to ask out loud."); return false; }
+    if (!this.holding) { stream.getTracks().forEach(t => t.stop()); return false; }  // let go during the prompt
+    this.stream = stream;
     this.chunks = [];
-    this.rec = new MediaRecorder(this.stream);
+    this.rec = new MediaRecorder(stream);
     this.rec.ondataavailable = e => { if (e.data.size) this.chunks.push(e.data); };
     this.rec.start();
     Talk.emit();
     return true;
   },
   async stop() {
+    this.holding = false;
     if (!this.rec) return;
     const rec = this.rec;
     this.rec = null;
@@ -82,10 +100,17 @@ const Mic = {
     const done = new Promise(res => { rec.onstop = res; });
     rec.stop();
     await done;
+    if (this.stream) { this.stream.getTracks().forEach(t => t.stop()); this.stream = null; }
     const blob = new Blob(this.chunks, { type: rec.mimeType || "audio/webm" });
     try {
-      if (blob.size > 2000) await fetch("/api/ask/audio", { method: "POST", headers: { "Content-Type": blob.type }, body: blob });
-    } finally { this.busy = false; Talk.emit(); }
+      if (blob.size < 2000) return;
+      const r = await fetch("/api/ask/audio", { method: "POST", headers: { "Content-Type": blob.type }, body: blob });
+      if (!r.ok) { note(r.status === 503 ? "Speech is off right now; type the question instead." : r.status === 429 ? "Still working on the last question." : "Couldn't send that recording."); return; }
+      const j = await r.json();
+      if (!j.heard) note("Didn't catch that. Hold Space while you speak.");
+      else Talk.speakId = j.id;
+    } catch (e) { note("The companion isn't answering. Is it still running?"); }
+    finally { this.busy = false; Talk.emit(); }
   }
 };
 
@@ -95,9 +120,11 @@ function useHoldToTalk(enabled) {
     const typing = e => /INPUT|TEXTAREA/.test((e.target && e.target.tagName) || "") || (e.target && e.target.isContentEditable);
     const down = e => { if (e.code === "Space" && !e.repeat && !typing(e)) { e.preventDefault(); Mic.start(); } };
     const up = e => { if (e.code === "Space" && !typing(e)) { e.preventDefault(); Mic.stop(); } };
+    const lost = () => { if (Mic.holding || Mic.rec) Mic.stop(); };  // a missed key-up never leaves the mic open
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
-    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); };
+    window.addEventListener("blur", lost);
+    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", lost); lost(); };
   }, [enabled]);
 }
 
@@ -131,7 +158,7 @@ function ChatDrawer({ opened, onClose }) {
   const [speak, setSpeak] = useState(Talk.speak);
   const end = useRef(null);
   useEffect(() => { if (end.current) end.current.scrollIntoView({ block: "end" }); }, [chat.length, opened, chat.length && chat[chat.length - 1].spoken]);
-  const send = () => { const t = text.trim(); if (!t) return; setText(""); askText(t); };
+  const send = () => { const t = text.trim(); if (!t) return; askText(t).then(ok => { if (ok) setText(""); }); };
   const detailLines = d => d.split("\n").map(s => s.trim()).filter(Boolean);
   return html`
     <${Drawer} opened=${opened} onClose=${onClose} position="right" size=${420} title="Ask the companion" overlayProps=${{ backgroundOpacity: 0.25 }}>
@@ -141,7 +168,7 @@ function ChatDrawer({ opened, onClose }) {
           ${chat.length === 0 ? html`<${Text} size="sm" c="dimmed">Ask what to do next, how to get somewhere, or about what's on screen. Hold Space to speak.</${Text}>` : null}
           ${chat.map(t => html`
             <div key=${t.id} style=${{ marginBottom: 14 }}>
-              <${Text} size="sm" fw=${600} c="blue.3">${t.q}</${Text}>
+              ${t.q ? html`<${Text} size="sm" fw=${600} c="blue.3">${t.q}</${Text}>` : null}
               ${t.state === "thinking" && !t.spoken ? html`<${Text} size="sm" c="dimmed">Thinking…</${Text}>` : null}
               ${t.spoken ? html`<${Text} size="sm" mt=${4}>${t.spoken}</${Text}>` : null}
               ${t.detail ? html`<div style=${{ marginTop: 6 }}>${detailLines(t.detail).map((l, i) => html`<${Text} key=${i} size="sm" c="dimmed">${l}</${Text}>`)}</div>` : null}

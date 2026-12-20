@@ -222,3 +222,50 @@ def test_typed_and_spoken_questions(kb, store, tmp_path):
     assert planner.calls[1]["history"][0]["q"] == "What next?"  # follow-ups see the last exchange
     assert store.session_cost() >= 0.02
     assert [e["q"] for e in store.events(kinds=("qa",))] == ["What next?", "what next"]
+
+
+def test_question_guards(kb, store, tmp_path):
+    seed(store)
+    settings = Settings(vault_dir=tmp_path / "vault", data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    app = create_app(settings, kb, store, None, planner=FakePlanner(), ears=FakeEars())
+    with TestClient(app) as c:
+        assert c.post("/api/ask", json={"text": "hi"}, headers={"Origin": "http://evil.example"}).status_code == 403
+        assert c.post("/api/ask", content=b"text=hi", headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code == 415
+        assert c.post("/api/ask", json={"text": 5}).status_code == 400
+        hub = app.state.hub
+        for _ in range(3):
+            hub.chat.append({"id": "x", "q": "q", "state": "thinking"})
+        assert c.post("/api/ask", json={"text": "one more"}).status_code == 429
+        hub.chat.clear()
+        turn = hub.new_turn("Is Big Boss next?", "typed")
+        assert hub.public(turn)["q"] == "(hidden until you get there)"
+
+
+def test_planner_billing_refusal_raises_credit_too_low(kb):
+    import anthropic
+    import httpx2
+    import pytest
+
+    from game_companion.costs import SpendingCap
+    from game_companion.planner import Planner
+    from game_companion.progress import mark_done
+    from game_companion.reader import CreditTooLow
+    from game_companion.spoilers import Checker, Gate
+
+    class Refusing:
+        messages = None
+
+        def stream(self, **kw):
+            resp = httpx2.Response(402, request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+            raise anthropic.APIStatusError("Your credit balance is too low.", response=resp, body=None)
+
+    fake = Refusing()
+    fake.messages = fake
+    prog, _ = mark_done(kb, {"level": 5}, ["mission.start"])
+    gate = Gate(kb, prog)
+    cap = SpendingCap(1.0)
+    p = Planner(kb, cap=cap, client=SimpleNamespace(beta=fake))
+    with pytest.raises(CreditTooLow):
+        p.ask("hi", gate, Checker(gate))
+    assert cap.spent == 0 and cap.reserved == 0

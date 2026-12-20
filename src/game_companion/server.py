@@ -45,6 +45,10 @@ WEB_PARTS = ["live.js", "shared.js", "talk.js", "map.js", "app.js"]
 FRAME_FRESH_S = 20  # a frame older than this is not "what's on screen now"
 HISTORY_TURNS = 4
 MAX_AUDIO_BYTES = 10_000_000
+MAX_ASK_BYTES = 4_000
+MAX_WAITING = 3  # questions waiting for an answer at once
+CHAT_ON_CONNECT = 50
+SEND_TIMEOUT_S = 2.0
 TRIGGER_MIN_GAP_S = 3.0
 MAX_FRAME_BYTES = 12_000_000
 STALE_CHECK_S = 15
@@ -79,6 +83,7 @@ class Hub:
             for e in store.events(kinds=("qa",))
         ]
         self.ask_lock = asyncio.Lock()
+        self.hearing = asyncio.Lock()
         self.kb = kb
         self.store = store
         self.reader = reader
@@ -123,7 +128,8 @@ class Hub:
         dead = []
         for ws in list(self.clients):
             try:
-                await ws.send_text(msg)
+                # A client that can't keep up is dropped rather than stalling reads and answers.
+                await asyncio.wait_for(ws.send_text(msg), SEND_TIMEOUT_S)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -133,8 +139,25 @@ class Hub:
 
     def new_turn(self, text: str, source: str) -> dict:
         turn = {"id": uuid.uuid4().hex[:12], "q": text, "spoken": "", "detail": None, "source": source, "ts": time.time(), "state": "thinking", "error": None}
+        # The screen as it was when John asked, not when the answer starts.
+        turn["_frame"] = self._fresh_frame()
         self.chat.append(turn)
         return turn
+
+    def waiting(self) -> int:
+        return sum(1 for t in self.chat if t.get("state") == "thinking")
+
+    def public(self, turn: dict) -> dict:
+        """A turn as the page sees it: internal fields dropped, locked names masked."""
+        checker = self.view.checker(Gate(self.kb, self.store.progress(), self.store.get("tracker") or {}))
+        out = {k: v for k, v in turn.items() if not k.startswith("_")}
+        for k in ("q", "spoken", "detail"):
+            if out.get(k) and checker.check(out[k]):
+                out[k] = "(hidden until you get there)"
+        return out
+
+    def public_chat(self) -> list[dict]:
+        return [self.public(t) for t in self.chat[-CHAT_ON_CONNECT:]]
 
     async def answer(self, turn: dict) -> None:
         """Answer one question with the gated planner, streaming sentences to the page."""
@@ -147,8 +170,9 @@ class Hub:
 
         async with self.ask_lock:
             if self.planner is None or self.paused:
+                turn.pop("_frame", None)
                 turn.update(state="done", error=self.warning or "Questions need the API; the companion is running without it.")
-                await self.send({"type": "answer", "turn": turn})
+                await self.send({"type": "answer", "turn": self.public(turn)})
                 return
             prog = self.store.progress()
             tracker = self.store.get("tracker") or {}
@@ -169,7 +193,7 @@ class Hub:
                 for t in self.chat
                 if t is not turn and t.get("state") == "done" and t.get("spoken") and not t.get("error")
             ][-HISTORY_TURNS:]
-            frame = await asyncio.to_thread(self._fresh_frame)
+            frame = turn.pop("_frame", None)
             try:
                 ans = await asyncio.to_thread(
                     self.planner.ask, turn["q"], gate, checker, goal, state, history, frame, on_sentence
@@ -178,8 +202,11 @@ class Hub:
                 await self._pause("API credit is too low, so reading and questions are paused.")
                 turn.update(state="done", error="API credit is too low.")
             except CapReached:
-                await self._pause("This run's spending cap is reached, so reading and questions are paused.")
-                turn.update(state="done", error="Spending cap reached.")
+                # A question can be too dear for what's left while frame reads still fit: pause only when nothing fits.
+                cap = self.planner.cap
+                if cap and cap.spent >= cap.cap - 0.004:
+                    await self._pause("This run's spending cap is reached, so reading and questions are paused.")
+                turn.update(state="done", error="Not enough of this run's budget left for a question.")
             except Exception as e:  # network, API errors: the next question may work
                 log.exception("question failed")
                 turn.update(state="done", error=f"Couldn't answer that ({type(e).__name__}). Try again.")
@@ -190,7 +217,7 @@ class Hub:
                 "qa",
                 {k: turn.get(k) for k in ("id", "q", "spoken", "detail", "source", "ts", "error", "ms_first", "blocked")},
             )
-        await self.send({"type": "answer", "turn": turn})
+        await self.send({"type": "answer", "turn": self.public(turn)})
 
     def _fresh_frame(self) -> bytes | None:
         path = self.settings.frames_dir / "latest.jpg"
@@ -289,6 +316,7 @@ def create_app(
         hub.wake = asyncio.Event()
         hub.read_lock = asyncio.Lock()
         hub.ask_lock = asyncio.Lock()
+        hub.hearing = asyncio.Lock()
         if hub.ears:
             # Load and warm the speech model now: its first use takes a few seconds.
             asyncio.get_running_loop().run_in_executor(None, _warm, hub.ears)
@@ -368,7 +396,7 @@ def create_app(
             raise HTTPException(400, "X-Frame-Ts must be a Unix time.")
         hub.last_frame_ts = time.time()
         hub.capture_seen = True
-        await asyncio.to_thread((settings.frames_dir / "latest.jpg").write_bytes, data)
+        await asyncio.to_thread(_write_atomic, settings.frames_dir / "latest.jpg", data)
         if source == "replay":
             # A replay waits for its read, so it keeps its order and paces itself.
             if hub.reader is None:
@@ -397,38 +425,63 @@ def create_app(
             raise HTTPException(404)
         return FileResponse(path)
 
+    def same_origin(request) -> bool:
+        """Only the dashboard itself may ask or listen: no other page in the browser."""
+        origin = request.headers.get("origin")
+        if origin is None:
+            return True  # not a browser page (curl, the capture program, tests)
+        host = request.headers.get("host", "")
+        return origin in (f"http://{host}", f"https://{host}")
+
+    async def read_capped(request: Request, limit: int) -> bytes:
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise HTTPException(413, "Too large.")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
     @app.post("/api/ask")
     async def ask(request: Request) -> JSONResponse:
-        body = await request.json()
-        text = (body.get("text") if isinstance(body, dict) else "") or ""
-        text = text.strip()[:500]
-        if not text:
+        if not same_origin(request):
+            raise HTTPException(403, "Ask from the dashboard.")
+        if not request.headers.get("content-type", "").startswith("application/json"):
+            raise HTTPException(415, "Send JSON.")
+        try:
+            body = json.loads(await read_capped(request, MAX_ASK_BYTES))
+        except ValueError:
+            raise HTTPException(400, "Send JSON.")
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str) or not text.strip():
             raise HTTPException(400, "Type a question.")
-        turn = hub.new_turn(text, "typed")
-        await hub.send({"type": "answer", "turn": turn})
+        if hub.waiting() >= MAX_WAITING:
+            raise HTTPException(429, "Still answering the last questions.")
+        turn = hub.new_turn(text.strip()[:500], "typed")
+        asyncio.create_task(hub.send({"type": "answer", "turn": hub.public(turn)}))
         asyncio.create_task(hub.answer(turn))
         return JSONResponse({"id": turn["id"]})
 
     @app.post("/api/ask/audio")
     async def ask_audio(request: Request) -> JSONResponse:
+        if not same_origin(request):
+            raise HTTPException(403, "Ask from the dashboard.")
         if hub.ears is None:
             raise HTTPException(503, "Speech is off; type the question instead.")
-        chunks, size = [], 0
-        async for chunk in request.stream():
-            size += len(chunk)
-            if size > MAX_AUDIO_BYTES:
-                raise HTTPException(413, "That recording is too long.")
-            chunks.append(chunk)
-        try:
-            heard = await asyncio.to_thread(hub.ears.hear, b"".join(chunks))
-        except VoiceUnavailable as e:
-            raise HTTPException(503, str(e))
-        text = heard.text.strip()
+        if hub.hearing.locked() or hub.waiting() >= MAX_WAITING:
+            raise HTTPException(429, "Still working on the last question.")
+        async with hub.hearing:  # one recording decoded at a time
+            data = await read_capped(request, MAX_AUDIO_BYTES)
+            try:
+                heard = await asyncio.to_thread(hub.ears.hear, data)
+            except VoiceUnavailable as e:
+                raise HTTPException(503, str(e))
+        text = heard.text.strip()[:500]
         if not text:
             return JSONResponse({"heard": "", "ms": heard.ms})
         turn = hub.new_turn(text, "voice")
         turn["stt_ms"] = heard.ms
-        await hub.send({"type": "answer", "turn": turn})
+        asyncio.create_task(hub.send({"type": "answer", "turn": hub.public(turn)}))
         asyncio.create_task(hub.answer(turn))
         return JSONResponse({"id": turn["id"], "heard": text, "ms": heard.ms})
 
@@ -447,6 +500,10 @@ def create_app(
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket) -> None:
+        origin = websocket.headers.get("origin")
+        if origin is not None and origin not in (f"http://{websocket.headers.get('host', '')}", f"https://{websocket.headers.get('host', '')}"):
+            await websocket.close(code=4403)
+            return
         if key:
             given = websocket.query_params.get("key") or websocket.cookies.get("gc_key")
             if not given or not secrets.compare_digest(given, key):
@@ -456,7 +513,7 @@ def create_app(
         hub.clients.add(websocket)
         try:
             await websocket.send_text(json.dumps({"type": "state", "data": hub.snapshot()}))
-            await websocket.send_text(json.dumps({"type": "chat", "chat": hub.chat}))
+            await websocket.send_text(json.dumps({"type": "chat", "chat": hub.public_chat()}))
             while True:
                 await websocket.receive_text()
         except WebSocketDisconnect:
@@ -489,3 +546,12 @@ def _warm(ears: Ears) -> None:
         list(model.transcribe(np.zeros(16000, dtype=np.float32), language="en", beam_size=1)[0])
     except Exception as e:  # speech stays off; typing still works
         log.warning("speech-to-text unavailable: %s", e)
+
+
+def _write_atomic(path, data: bytes) -> None:
+    """Write then rename, so a reader never sees half a frame."""
+    import os
+
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
